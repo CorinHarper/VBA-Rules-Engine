@@ -1,0 +1,292 @@
+'==============================================================================
+' CERule - one constraint rule, owned by an activity type (the "subject").
+'
+'   WHEN  SubjectType occurs  [LocMode LocList]
+'   THEN  [Effect]  [TargetMode TargetList]
+'   WHERE [Scope Distance ScopeLocList]
+'
+' A rule can describe itself in plain English (Sentence), check itself for
+' completeness (Validate), and answer the questions the contradiction checker
+' and the evaluation engine ask (WhenContains, TargetContains, ForbidsLocation).
+'==============================================================================
+Option Explicit
+
+Public RuleID As String
+Public Enabled As Boolean
+Public subjectType As String
+
+Public LocMode As ceLocMode
+Public LocList As String
+
+Public Effect As ceEffect
+Public TargetMode As ceTargetMode
+Public TargetList As String
+
+Public scope As ceScope
+Public Distance As Double
+Public ScopeLocList As String
+
+Public Note As String
+Public Modified As Date
+
+Private Sub Class_Initialize()
+    Enabled = True
+    LocMode = ceLocAnywhere
+    Effect = ceProhibit
+    TargetMode = ceTargetOnly
+    scope = ceScopeSameLocation
+End Sub
+
+'------------------------------------------------------------------------------
+' Which parts of the sentence are in play
+'------------------------------------------------------------------------------
+Public Property Get NeedsLocList() As Boolean
+    NeedsLocList = (LocMode <> ceLocAnywhere)
+End Property
+
+Public Property Get UsesTargets() As Boolean
+    UsesTargets = (Effect <> ceBlockSelf)
+End Property
+
+Public Property Get NeedsTargetList() As Boolean
+    NeedsTargetList = UsesTargets And (TargetMode <> ceTargetAny)
+End Property
+
+Public Property Get UsesScope() As Boolean
+    UsesScope = (Effect <> ceBlockSelf)
+End Property
+
+Public Property Get NeedsScopeList() As Boolean
+    NeedsScopeList = UsesScope And (scope = ceScopeAtLocations Or scope = ceScopeWithinOfLocations)
+End Property
+
+Public Property Get UsesDistance() As Boolean
+    UsesDistance = UsesScope And (scope = ceScopeWithin Or scope = ceScopeWithinOfLocations)
+End Property
+
+'------------------------------------------------------------------------------
+' Membership tests
+'------------------------------------------------------------------------------
+
+' Does the WHEN clause apply when the subject is at loc?
+Public Function WhenContains(ByVal loc As String) As Boolean
+    Select Case LocMode
+        Case ceLocAt: WhenContains = ListContains(LocList, loc)
+        Case ceLocNotAt: WhenContains = Not ListContains(LocList, loc)
+        Case Else: WhenContains = True
+    End Select
+End Function
+
+' Is activity type t one of this rule's targets?
+Public Function TargetContains(ByVal t As String) As Boolean
+    If Not UsesTargets Then Exit Function
+    Select Case TargetMode
+        Case ceTargetAny: TargetContains = True
+        Case ceTargetOnly: TargetContains = ListContains(TargetList, t)
+        Case ceTargetExcept: TargetContains = Not ListContains(TargetList, t)
+    End Select
+End Function
+
+' For block rules: is the subject forbidden at loc?
+Public Function ForbidsLocation(ByVal loc As String) As Boolean
+    If Effect <> ceBlockSelf Then Exit Function
+    Select Case LocMode
+        Case ceLocAt: ForbidsLocation = ListContains(LocList, loc)
+        Case ceLocNotAt: ForbidsLocation = Not ListContains(LocList, loc)
+    End Select
+End Function
+
+'------------------------------------------------------------------------------
+' Clears values the current settings do not use (call before saving)
+'------------------------------------------------------------------------------
+Public Sub Normalize()
+    If Not NeedsLocList Then LocList = ""
+    If Not NeedsTargetList Then TargetList = ""
+    If Not NeedsScopeList Then ScopeLocList = ""
+    If Not UsesDistance Then Distance = 0
+    If Effect = ceBlockSelf Then
+        TargetMode = ceTargetAny
+        scope = ceScopeSameLocation
+    End If
+End Sub
+
+Public Function Clone() As CERule
+    Dim R As CERule
+    Set R = New CERule
+    R.RuleID = RuleID
+    R.Enabled = Enabled
+    R.subjectType = subjectType
+    R.LocMode = LocMode
+    R.LocList = LocList
+    R.Effect = Effect
+    R.TargetMode = TargetMode
+    R.TargetList = TargetList
+    R.scope = scope
+    R.Distance = Distance
+    R.ScopeLocList = ScopeLocList
+    R.Note = Note
+    R.Modified = Modified
+    Set Clone = R
+End Function
+
+'------------------------------------------------------------------------------
+' Canonical key of the rule's logic (only the parts in play).
+' includeNote adds the note, so the form can detect unsaved edits.
+'------------------------------------------------------------------------------
+Public Function Signature(Optional ByVal includeNote As Boolean = False) As String
+    Dim s As String
+    s = LCase$(subjectType) & "#" & LocModeCode(LocMode)
+    If NeedsLocList Then s = s & "#" & LCase$(LocList)
+    s = s & "#" & EffectCode(Effect)
+    If UsesTargets Then
+        s = s & "#" & TargetModeCode(TargetMode)
+        If NeedsTargetList Then s = s & "#" & LCase$(TargetList)
+        s = s & "#" & ScopeCode(scope)
+        If UsesDistance Then s = s & "#" & CStr(Distance)
+        If NeedsScopeList Then s = s & "#" & LCase$(ScopeLocList)
+    End If
+    If includeNote Then s = s & "#" & Note
+    Signature = s
+End Function
+
+'------------------------------------------------------------------------------
+' "" when the rule is complete, otherwise what is still missing
+'------------------------------------------------------------------------------
+Public Function Validate() As String
+    If Len(subjectType) = 0 Then
+        Validate = "select an activity type."
+        Exit Function
+    End If
+
+    If Effect = ceBlockSelf And LocMode = ceLocAnywhere Then
+        Validate = "a block rule needs locations. In WHEN choose 'occurs at...' (never allowed there) " & _
+                   "or 'occurs anywhere except...' (only allowed there)."
+        Exit Function
+    End If
+
+    If NeedsLocList And ListCount(LocList) = 0 Then
+        Validate = "WHEN - tick at least one location."
+        Exit Function
+    End If
+
+    If Not UsesTargets Then Exit Function
+
+    If NeedsTargetList And ListCount(TargetList) = 0 Then
+        Validate = "THEN - tick at least one activity type."
+        Exit Function
+    End If
+
+    If UsesDistance And Distance <= 0 Then
+        Validate = "WHERE - enter a distance in metres greater than 0."
+        Exit Function
+    End If
+
+    If NeedsScopeList And ListCount(ScopeLocList) = 0 Then
+        Validate = "WHERE - tick at least one location."
+        Exit Function
+    End If
+End Function
+
+'------------------------------------------------------------------------------
+' Plain English. Missing parts show as [choose ...] prompts.
+'------------------------------------------------------------------------------
+Public Function Sentence() As String
+    Dim s As String
+
+    If Effect = ceBlockSelf Then
+        Select Case LocMode
+            Case ceLocAt
+                Sentence = subjectType & " is never allowed at " & ListOrHint(LocList, "or", "choose locations") & "."
+            Case ceLocNotAt
+                Sentence = subjectType & " is only allowed at " & ListOrHint(LocList, "or", "choose locations") & "."
+            Case Else
+                Sentence = subjectType & " is blocked [choose where in WHEN]."
+        End Select
+        Exit Function
+    End If
+
+    s = "When " & subjectType & " occurs " & WhenPhrase() & ", "
+    If Effect = ceAllow Then s = s & "allow " Else s = s & "prohibit "
+    s = s & TargetPhrase() & " " & ScopeText(subjectType) & "."
+    If Effect = ceAllow Then s = s & " Guaranteed: no rule may prohibit this."
+    Sentence = s
+End Function
+
+Public Function WhenPhrase() As String
+    Select Case LocMode
+        Case ceLocAt: WhenPhrase = "at " & ListOrHint(LocList, "or", "choose locations")
+        Case ceLocNotAt: WhenPhrase = "anywhere except " & ListOrHint(LocList, "or", "choose locations")
+        Case Else: WhenPhrase = "anywhere"
+    End Select
+End Function
+
+Public Function TargetPhrase() As String
+    Select Case TargetMode
+        Case ceTargetAny: TargetPhrase = "any other activity"
+        Case ceTargetExcept: TargetPhrase = "any other activity except " & ListOrHint(TargetList, "or", "choose activities")
+        Case Else: TargetPhrase = ListOrHint(TargetList, "or", "choose activities")
+    End Select
+End Function
+
+' WHERE clause. relativeTo names the subject ("of the Welding" / "as Welding").
+Public Function ScopeText(Optional ByVal relativeTo As String = "") As String
+    Select Case scope
+        Case ceScopeWithin
+            ScopeText = "within " & DistanceText()
+            If Len(relativeTo) > 0 Then ScopeText = ScopeText & " of " & relativeTo
+        Case ceScopeAtLocations
+            ScopeText = "at " & ListOrHint(ScopeLocList, "or", "choose locations")
+        Case ceScopeWithinOfLocations
+            ScopeText = "within " & DistanceText() & " of " & ListOrHint(ScopeLocList, "or", "choose locations")
+        Case ceScopeAnywhere
+            ScopeText = "anywhere on site"
+        Case Else
+            ScopeText = "at the same location"
+            If Len(relativeTo) > 0 Then ScopeText = ScopeText & " as " & relativeTo
+    End Select
+End Function
+
+Private Function DistanceText() As String
+    If Distance > 0 Then
+        DistanceText = CStr(Distance) & " m"
+    Else
+        DistanceText = "[enter distance] m"
+    End If
+End Function
+
+Private Function ListOrHint(ByVal s As String, ByVal conj As String, ByVal hint As String) As String
+    If ListCount(s) = 0 Then
+        ListOrHint = "[" & hint & "]"
+    Else
+        ListOrHint = NiceList(s, conj)
+    End If
+End Function
+
+'------------------------------------------------------------------------------
+' Short category shown in the rule list
+'------------------------------------------------------------------------------
+Public Function Kind() As String
+    If Effect = ceBlockSelf Then
+        If LocMode = ceLocNotAt Then Kind = "Location limit" Else Kind = "Location ban"
+        Exit Function
+    End If
+    If Effect = ceAllow Then
+        Kind = "Allowance"
+        Exit Function
+    End If
+    Select Case scope
+        Case ceScopeWithin: Kind = "Proximity"
+        Case ceScopeAtLocations: Kind = "Zone"
+        Case ceScopeWithinOfLocations: Kind = "Zone + distance"
+        Case ceScopeAnywhere: Kind = "Site-wide"
+        Case Else: Kind = "Same location"
+    End Select
+End Function
+
+' Reference used in messages: "R0003" or "this rule" for an unsaved rule
+Public Function Ref() As String
+    If Len(RuleID) = 0 Then Ref = "this rule" Else Ref = RuleID
+End Function
+
+
+

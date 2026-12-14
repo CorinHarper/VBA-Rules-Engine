@@ -1,0 +1,58 @@
+'==============================================================================
+' Constraint Evaluation Engine - the rule builder's output
+'
+'     Dim rs As CERuleSet
+'     Set rs = GetRuleSet()
+'
+' GetRuleSet reads the saved rules (CE_Rules sheet), leaves out the ones that
+' are switched off or incomplete, checks the rest for contradictions and for
+' names missing from Activities_Table / Locations_Table, and returns them
+' compiled and indexed as a CERuleSet: one of the two inputs to finding
+' violations (ActivityData is the other). The rule builder itself never looks
+' at activity data. Build the set once per run and reuse it: it is a snapshot
+' and does not change if the sheet changes.
+'==============================================================================
+Option Explicit
+
+Public Function GetRuleSet() As CERuleSet
+    Dim rs As CERuleSet
+    ClearDistanceCache                  ' pick up any change to the map
+    Set rs = New CERuleSet
+    rs.Build LoadRules(), GetTypesSafe(), GetLocationsSafe()
+    Set GetRuleSet = rs
+End Function
+
+' Write the compiled rule set to a sheet, as a flat table plus its summary.
+' For checking what a violation procedure will receive.
+Public Sub PreviewRuleSet()
+    Const PREVIEW_SHEET As String = "CE_RuleSet"
+    Dim rs As CERuleSet, ws As Worksheet, data As Variant, lines As Variant, i As Long
+
+    Set rs = GetRuleSet()
+
+    ' Sheet names are case-insensitive in Excel, so match them the same way
+    For i = 1 To ThisWorkbook.Worksheets.Count
+        If StrComp(ThisWorkbook.Worksheets(i).name, PREVIEW_SHEET, vbTextCompare) = 0 Then
+            Set ws = ThisWorkbook.Worksheets(i)
+            Exit For
+        End If
+    Next i
+    If ws Is Nothing Then
+        Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+        ws.name = PREVIEW_SHEET
+    End If
+
+    ws.Cells.Clear
+    lines = Split(rs.Summary, vbCrLf)
+    For i = 0 To UBound(lines)
+        ws.Cells(i + 1, 1).value = "'" & lines(i)
+    Next i
+    data = rs.ToArray()
+    With ws.Cells(UBound(lines) + 3, 1).Resize(UBound(data, 1), UBound(data, 2))
+        .NumberFormat = "@"
+        .value = data
+        .Rows(1).Font.bold = True
+    End With
+    ws.Columns(1).ColumnWidth = 10
+    ws.Activate
+End Sub

@@ -1,0 +1,37 @@
+'==============================================================================
+' Constraint Evaluation Engine - open the rule builder
+'
+' ShowRuleBuilder reads the activity types from Activities_Table and the
+' locations from Locations_Table, passes them to frmRuleBuilder as arrays, and
+' shows the form. Run it from the Macros dialog (Alt+F8) or a button.
+'==============================================================================
+Option Explicit
+
+Public Sub ShowRuleBuilder()
+    Dim activityTypes As Variant, locations As Variant, f As frmRuleBuilder
+
+    On Error GoTo Failed
+    activityTypes = GetActivityTypes()
+    locations = GetLocations()
+    ClearDistanceCache
+
+    Set f = New frmRuleBuilder
+    f.Init activityTypes, locations
+    f.Show vbModal
+    Set f = Nothing
+    Exit Sub
+
+Failed:
+    MsgBox "The rule builder could not open:" & vbCrLf & vbCrLf & Err.Description, vbExclamation, "Rule builder"
+End Sub
+
+' Build the rule set exactly as a violation procedure would receive it, and
+' report its health: contradictions, incomplete rules, unknown names.
+Public Sub CheckAllRules()
+    Dim report As String
+    report = GetRuleSet().Summary
+    If Len(report) > 1000 Then report = Left$(report, 1000) & vbCrLf & "... (run PreviewRuleSet for the full text)"
+    MsgBox report, vbInformation, "Rule set check"
+End Sub
+
+

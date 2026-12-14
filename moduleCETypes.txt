@@ -1,0 +1,286 @@
+'==============================================================================
+' Constraint Evaluation Engine - rule vocabulary and list helpers
+'
+' Every rule is one sentence:
+'
+'     WHEN  <activity type> occurs  anywhere | at L... | anywhere except L...
+'     THEN  prohibit | allow (guarantee) | block this activity   <targets>
+'     WHERE same location | within d m | at locations | within d m of locations | anywhere
+'
+' The enum values equal the ListIndex of the matching combo box on
+' frmRuleBuilder. Each also has a readable text code used on the CE_Rules sheet.
+'
+' Rules never override each other. A prohibition and an allowance that cover
+' the same situation are a contradiction, and the form refuses to save it.
+'==============================================================================
+Option Explicit
+
+' WHEN: where the subject activity must be for the rule to apply
+Public Enum ceLocMode
+    ceLocAnywhere = 0
+    ceLocAt = 1
+    ceLocNotAt = 2
+End Enum
+
+' THEN: what the rule does
+Public Enum ceEffect
+    ceProhibit = 0      ' the target activities may not be in the WHERE area
+    ceAllow = 1         ' guarantee: no other rule may prohibit this situation
+    ceBlockSelf = 2     ' the subject activity itself may not be at the WHEN locations
+End Enum
+
+' THEN: which other activities the rule is about
+Public Enum ceTargetMode
+    ceTargetAny = 0
+    ceTargetOnly = 1
+    ceTargetExcept = 2
+End Enum
+
+' WHERE: position of the target activity relative to the subject
+Public Enum ceScope
+    ceScopeSameLocation = 0
+    ceScopeWithin = 1               ' within d metres of the subject's location
+    ceScopeAtLocations = 2          ' at named locations
+    ceScopeWithinOfLocations = 3    ' within d metres of named locations
+    ceScopeAnywhere = 4             ' anywhere on site (time overlap only)
+End Enum
+
+' Answer to "does this rule cover this placement?" (CERuleSpec.AppliesToPair)
+Public Enum ceMatchResult
+    ceMatchNo = 0
+    ceMatchUnknown = 1      ' depends on a distance that no one could supply
+    ceMatchYes = 2
+End Enum
+
+' How a CEMatchSet reads its list of names
+Public Enum ceSetMode
+    ceSetAll = 0            ' every name is in the set (the list is empty)
+    ceSetOnly = 1           ' only the listed names
+    ceSetExcept = 2         ' every name except the listed ones
+End Enum
+
+' Same three-way values as plain constants (used internally)
+Public Const CE_NO As Long = 0
+Public Const CE_MAYBE As Long = 1
+Public Const CE_YES As Long = 2
+
+Public Const CE_LIST_DELIM As String = "|"
+
+'------------------------------------------------------------------------------
+' Enum <-> text code
+'------------------------------------------------------------------------------
+Public Function LocModeCode(ByVal v As ceLocMode) As String
+    Select Case v
+        Case ceLocAt: LocModeCode = "AT"
+        Case ceLocNotAt: LocModeCode = "NOT_AT"
+        Case Else: LocModeCode = "ANYWHERE"
+    End Select
+End Function
+
+Public Function LocModeFromCode(ByVal s As String) As ceLocMode
+    Select Case UCase$(Trim$(s))
+        Case "AT": LocModeFromCode = ceLocAt
+        Case "NOT_AT": LocModeFromCode = ceLocNotAt
+        Case Else: LocModeFromCode = ceLocAnywhere
+    End Select
+End Function
+
+Public Function EffectCode(ByVal v As ceEffect) As String
+    Select Case v
+        Case ceAllow: EffectCode = "ALLOW"
+        Case ceBlockSelf: EffectCode = "BLOCK_SELF"
+        Case Else: EffectCode = "PROHIBIT"
+    End Select
+End Function
+
+Public Function EffectFromCode(ByVal s As String) As ceEffect
+    Select Case UCase$(Trim$(s))
+        Case "ALLOW", "PERMIT": EffectFromCode = ceAllow
+        Case "BLOCK_SELF": EffectFromCode = ceBlockSelf
+        Case Else: EffectFromCode = ceProhibit
+    End Select
+End Function
+
+Public Function TargetModeCode(ByVal v As ceTargetMode) As String
+    Select Case v
+        Case ceTargetAny: TargetModeCode = "ANY"
+        Case ceTargetExcept: TargetModeCode = "EXCEPT"
+        Case Else: TargetModeCode = "ONLY"
+    End Select
+End Function
+
+Public Function TargetModeFromCode(ByVal s As String) As ceTargetMode
+    Select Case UCase$(Trim$(s))
+        Case "ANY": TargetModeFromCode = ceTargetAny
+        Case "EXCEPT": TargetModeFromCode = ceTargetExcept
+        Case Else: TargetModeFromCode = ceTargetOnly
+    End Select
+End Function
+
+Public Function ScopeCode(ByVal v As ceScope) As String
+    Select Case v
+        Case ceScopeWithin: ScopeCode = "WITHIN"
+        Case ceScopeAtLocations: ScopeCode = "AT_LOCATIONS"
+        Case ceScopeWithinOfLocations: ScopeCode = "WITHIN_OF_LOCATIONS"
+        Case ceScopeAnywhere: ScopeCode = "ANYWHERE"
+        Case Else: ScopeCode = "SAME_LOCATION"
+    End Select
+End Function
+
+Public Function ScopeFromCode(ByVal s As String) As ceScope
+    Select Case UCase$(Trim$(s))
+        Case "WITHIN": ScopeFromCode = ceScopeWithin
+        Case "AT_LOCATIONS": ScopeFromCode = ceScopeAtLocations
+        Case "WITHIN_OF_LOCATIONS": ScopeFromCode = ceScopeWithinOfLocations
+        Case "ANYWHERE": ScopeFromCode = ceScopeAnywhere
+        Case Else: ScopeFromCode = ceScopeSameLocation
+    End Select
+End Function
+
+'------------------------------------------------------------------------------
+' Delimited lists ("A|B|C")
+'------------------------------------------------------------------------------
+
+' 0-based String array; UBound = -1 when empty
+Public Function SplitList(ByVal s As String) As Variant
+    Dim raw As Variant, out() As String, i As Long, n As Long, t As String
+
+    If Len(Trim$(s)) = 0 Then
+        SplitList = Split(vbNullString, CE_LIST_DELIM)
+        Exit Function
+    End If
+
+    raw = Split(s, CE_LIST_DELIM)
+    ReDim out(0 To UBound(raw))
+    For i = 0 To UBound(raw)
+        t = Trim$(raw(i))
+        If Len(t) > 0 Then
+            out(n) = t
+            n = n + 1
+        End If
+    Next i
+
+    If n = 0 Then
+        SplitList = Split(vbNullString, CE_LIST_DELIM)
+    Else
+        ReDim Preserve out(0 To n - 1)
+        SplitList = out
+    End If
+End Function
+
+Public Function ListCount(ByVal s As String) As Long
+    ListCount = UBound(SplitList(s)) + 1
+End Function
+
+Public Function ListContains(ByVal s As String, ByVal item As String) As Boolean
+    Dim items As Variant, i As Long
+    items = SplitList(s)
+    For i = LBound(items) To UBound(items)
+        If StrComp(items(i), Trim$(item), vbTextCompare) = 0 Then
+            ListContains = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+' Adds item to the list if it is not already there
+Public Function ListAdd(ByVal s As String, ByVal item As String) As String
+    If Len(Trim$(item)) = 0 Or ListContains(s, item) Then
+        ListAdd = s
+    ElseIf Len(s) = 0 Then
+        ListAdd = Trim$(item)
+    Else
+        ListAdd = s & CE_LIST_DELIM & Trim$(item)
+    End If
+End Function
+
+' "A", "A or B", "A, B or C"; with maxShown > 0: "A, B, C and 4 more"
+Public Function NiceList(ByVal s As String, Optional ByVal conj As String = "or", _
+                         Optional ByVal maxShown As Long = 0) As String
+    Dim items As Variant, n As Long, i As Long, out As String
+
+    items = SplitList(s)
+    n = UBound(items) + 1
+
+    If n = 0 Then
+        NiceList = ""
+    ElseIf maxShown > 0 And n > maxShown Then
+        For i = 0 To maxShown - 1
+            If i > 0 Then out = out & ", "
+            out = out & items(i)
+        Next i
+        NiceList = out & " and " & (n - maxShown) & " more"
+    ElseIf n = 1 Then
+        NiceList = items(0)
+    Else
+        For i = 0 To n - 2
+            If i > 0 Then out = out & ", "
+            out = out & items(i)
+        Next i
+        NiceList = out & " " & conj & " " & items(n - 1)
+    End If
+End Function
+
+Public Function SameText(ByVal a As String, ByVal b As String) As Boolean
+    SameText = (StrComp(Trim$(a), Trim$(b), vbTextCompare) = 0)
+End Function
+
+Public Function Capitalise(ByVal s As String) As String
+    If Len(s) = 0 Then Exit Function
+    Capitalise = UCase$(Left$(s, 1)) & Mid$(s, 2)
+End Function
+
+Public Function MaxTri(ByVal a As Long, ByVal b As Long) As Long
+    If a > b Then MaxTri = a Else MaxTri = b
+End Function
+
+Public Function MinTri(ByVal a As Long, ByVal b As Long) As Long
+    If a < b Then MinTri = a Else MinTri = b
+End Function
+
+'------------------------------------------------------------------------------
+' Accepts a 1-D or 2-D array, a Range or a single value; trims, drops blanks
+' and case-insensitive duplicates, keeps first-seen order. Returns a 0-based
+' Variant array (UBound = -1 when empty).
+'------------------------------------------------------------------------------
+Public Function CleanList(ByVal v As Variant) As Variant
+    Dim d As Object, src As Variant, x As Variant
+
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = vbTextCompare
+
+    If IsObject(v) Then
+        src = v.value
+    Else
+        src = v
+    End If
+
+    If IsArray(src) Then
+        For Each x In src
+            AddClean d, x
+        Next x
+    ElseIf Not IsEmpty(src) Then
+        AddClean d, src
+    End If
+
+    If d.Count = 0 Then
+        CleanList = Split(vbNullString, CE_LIST_DELIM)
+    Else
+        CleanList = d.Keys
+    End If
+End Function
+
+Private Sub AddClean(ByVal d As Object, ByVal x As Variant)
+    Dim t As String
+    If isError(x) Or IsNull(x) Or IsEmpty(x) Then Exit Sub
+    t = Trim$(CStr(x))
+    If Len(t) = 0 Then Exit Sub
+    If InStr(t, CE_LIST_DELIM) > 0 Then
+        Debug.Print "CE warning: '" & t & "' contains '" & CE_LIST_DELIM & "' (the list separator) and was skipped."
+        Exit Sub
+    End If
+    If Not d.Exists(t) Then d.Add t, t
+End Sub
+
+
+

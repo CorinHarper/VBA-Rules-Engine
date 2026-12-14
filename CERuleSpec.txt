@@ -1,0 +1,276 @@
+'==============================================================================
+' CERuleSpec - one rule, compiled for evaluation. Read-only.
+'
+' This is what a violation-finding procedure works with. Every rule is either:
+'
+'   a PAIR rule (Effect = ceProhibit or ceAllow) about two activities that are
+'   active at the same time:
+'       subject activity : type = SubjectType, location in WhenLocations
+'       other activity   : type in Targets, placed as described by Placement:
+'           ceScopeSameLocation       other location = subject location
+'           ceScopeWithin             distance(subject loc, other loc) <= DistanceM
+'           ceScopeAtLocations        other location in ZoneLocations
+'           ceScopeWithinOfLocations  distance(any ZoneLocation, other loc) <= DistanceM
+'           ceScopeAnywhere           anywhere
+'
+'   or a BLOCK rule (Effect = ceBlockSelf) about one activity on its own:
+'       an activity of type SubjectType at a location in WhenLocations breaks it.
+'
+' Pair rules are directional: the subject is the activity whose type owns the
+' rule. Evaluate each rule with each active activity of SubjectType as the
+' subject, against every OTHER active activity. Never pair an activity with
+' itself. Two different activities of the same type do form a pair.
+'
+' Prohibit rules are the restrictions to report. Allow rules are guarantees.
+' The rule builder never lets one overlap a prohibition, so a violation check
+' can skip them (IsRestriction = False).
+'
+' AppliesToPair, BlocksPlacement and the Explain functions encode these
+' meanings in one place. They know nothing about time; the caller decides
+' which activities overlap. Distances come from DistanceBetweenLocations
+' (modCEDistance), the one function to fill in with your map logic.
+'==============================================================================
+Option Explicit
+
+Private mRuleID As String
+Private mSubject As String
+Private mEffect As ceEffect
+Private mWhen As CEMatchSet
+Private mTargets As CEMatchSet
+Private mPlacement As ceScope
+Private mDistance As Double
+Private mZone As CEMatchSet
+Private mSentence As String
+Private mKind As String
+Private mNote As String
+
+Friend Sub Init(ByVal source As CERule)
+    Dim R As CERule
+    Set R = source.Clone
+    R.Normalize
+
+    mRuleID = R.RuleID
+    mSubject = Trim$(R.subjectType)
+    mEffect = R.Effect
+    mPlacement = R.scope
+    mDistance = R.Distance
+    mSentence = R.Sentence
+    mKind = R.Kind
+    mNote = R.Note
+
+    Set mWhen = New CEMatchSet
+    Select Case R.LocMode
+        Case ceLocAt: mWhen.Init ceSetOnly, R.LocList
+        Case ceLocNotAt: mWhen.Init ceSetExcept, R.LocList
+        Case Else: mWhen.Init ceSetAll, ""
+    End Select
+
+    Set mTargets = New CEMatchSet
+    If R.Effect = ceBlockSelf Then
+        mTargets.Init ceSetOnly, ""                 ' no targets
+    Else
+        Select Case R.TargetMode
+            Case ceTargetOnly: mTargets.Init ceSetOnly, R.TargetList
+            Case ceTargetExcept: mTargets.Init ceSetExcept, R.TargetList
+            Case Else: mTargets.Init ceSetAll, ""
+        End Select
+    End If
+
+    Set mZone = New CEMatchSet
+    If R.NeedsScopeList Then mZone.Init ceSetOnly, R.ScopeLocList Else mZone.Init ceSetOnly, ""
+End Sub
+
+'------------------------------------------------------------------------------
+' Fields
+'------------------------------------------------------------------------------
+Public Property Get RuleID() As String
+    RuleID = mRuleID
+End Property
+Public Property Get subjectType() As String
+    subjectType = mSubject
+End Property
+Public Property Get Effect() As ceEffect
+    Effect = mEffect
+End Property
+Public Property Get WhenLocations() As CEMatchSet
+    Set WhenLocations = mWhen
+End Property
+Public Property Get Targets() As CEMatchSet
+    Set Targets = mTargets
+End Property
+Public Property Get Placement() As ceScope
+    Placement = mPlacement
+End Property
+Public Property Get DistanceM() As Double
+    DistanceM = mDistance
+End Property
+Public Property Get ZoneLocations() As CEMatchSet
+    Set ZoneLocations = mZone
+End Property
+Public Property Get Sentence() As String
+    Sentence = mSentence
+End Property
+Public Property Get Kind() As String
+    Kind = mKind
+End Property
+Public Property Get Note() As String
+    Note = mNote
+End Property
+
+' True for rules to report when broken (prohibit and block); False for allow rules
+Public Property Get IsRestriction() As Boolean
+    IsRestriction = (mEffect <> ceAllow)
+End Property
+
+Public Property Get IsBlock() As Boolean
+    IsBlock = (mEffect = ceBlockSelf)
+End Property
+
+Public Property Get IsPairRule() As Boolean
+    IsPairRule = (mEffect <> ceBlockSelf)
+End Property
+
+' True when evaluating the rule needs distances between locations
+Public Property Get NeedsDistance() As Boolean
+    NeedsDistance = IsPairRule And (mPlacement = ceScopeWithin Or mPlacement = ceScopeWithinOfLocations)
+End Property
+
+' "R0003", or "this rule" for a rule that has not been saved yet
+Public Property Get Ref() As String
+    If Len(mRuleID) = 0 Then Ref = "this rule" Else Ref = mRuleID
+End Property
+
+'------------------------------------------------------------------------------
+' Matching
+'------------------------------------------------------------------------------
+
+' BLOCK rules: is an activity of this type at this location forbidden?
+Public Function BlocksPlacement(ByVal activityType As String, ByVal location As String) As Boolean
+    If mEffect <> ceBlockSelf Then Exit Function
+    If Not SameText(activityType, mSubject) Then Exit Function
+    BlocksPlacement = mWhen.Contains(location)
+End Function
+
+' PAIR rules: does the rule cover a subject activity (subjectType at
+' subjectLocation) and another activity (otherType at otherLocation) that are
+' active at the same time? Directional: the subject must be of SubjectType.
+' Returns ceMatchUnknown only when the answer depends on a distance that
+' DistanceBetweenLocations (modCEDistance) could not supply.
+Public Function AppliesToPair(ByVal subjectType As String, ByVal subjectLocation As String, _
+                              ByVal otherType As String, ByVal otherLocation As String) As ceMatchResult
+    If mEffect = ceBlockSelf Then Exit Function
+    If Not SameText(subjectType, mSubject) Then Exit Function
+    If Not mWhen.Contains(subjectLocation) Then Exit Function
+    If Not mTargets.Contains(otherType) Then Exit Function
+    AppliesToPair = PlacementMatch(subjectLocation, otherLocation)
+End Function
+
+' The WHERE part alone: is otherLocation inside the area this rule restricts
+' around a subject at subjectLocation?
+Public Function PlacementMatch(ByVal subjectLocation As String, ByVal otherLocation As String) As ceMatchResult
+    Dim zone As Variant, i As Long, best As ceMatchResult
+    Select Case mPlacement
+        Case ceScopeSameLocation
+            If SameText(subjectLocation, otherLocation) Then PlacementMatch = ceMatchYes
+        Case ceScopeWithin
+            PlacementMatch = WithinMatch(subjectLocation, otherLocation)
+        Case ceScopeAtLocations
+            If mZone.Contains(otherLocation) Then PlacementMatch = ceMatchYes
+        Case ceScopeWithinOfLocations
+            zone = mZone.items
+            For i = LBound(zone) To UBound(zone)
+                best = MaxTri(best, WithinMatch(zone(i), otherLocation))
+                If best = ceMatchYes Then Exit For
+            Next i
+            PlacementMatch = best
+        Case ceScopeAnywhere
+            PlacementMatch = ceMatchYes
+    End Select
+End Function
+
+' Order-independent key for "this rule, these two activities", for
+' de-duplicating findings: when both activities' types fit the rule (e.g. two
+' Welding activities at the same location) the pair matches in both orders but
+' is one breach. Pass any unique activity identifiers (e.g. ActivityID).
+Public Function PairKey(ByVal activityIdA As String, ByVal activityIdB As String) As String
+    If StrComp(activityIdA, activityIdB, vbTextCompare) <= 0 Then
+        PairKey = mRuleID & "|" & activityIdA & "|" & activityIdB
+    Else
+        PairKey = mRuleID & "|" & activityIdB & "|" & activityIdA
+    End If
+End Function
+
+'------------------------------------------------------------------------------
+' Plain-English explanations for reports
+'------------------------------------------------------------------------------
+
+' Why a pair is covered, e.g.
+' "R0001: Thing 1 (Drilling) at Building 1 is 0 m from Thing 2 (Welding) at
+'  Building 1 - limit 100 m. Rule: When Welding occurs anywhere, ..."
+Public Function ExplainPair(ByVal subjectName As String, ByVal subjectLocation As String, _
+                            ByVal otherName As String, ByVal otherType As String, ByVal otherLocation As String) As String
+    Dim who As String, why As String, d As Double, zone As Variant, i As Long, bestD As Double, bestP As String
+
+    who = otherName & " (" & otherType & ") at " & otherLocation
+    Select Case mPlacement
+        Case ceScopeSameLocation
+            why = who & " is at the same location as " & subjectName & " (" & mSubject & ")"
+        Case ceScopeWithin
+            d = LocationDistance(subjectLocation, otherLocation)
+            why = who & " is " & MetresText(d) & " from " & subjectName & " (" & mSubject & ") at " & _
+                  subjectLocation & " - limit " & MetresText(mDistance)
+        Case ceScopeAtLocations
+            why = who & " is in this rule's restricted locations while " & subjectName & " (" & mSubject & _
+                  ") is at " & subjectLocation
+        Case ceScopeWithinOfLocations
+            bestD = -1
+            zone = mZone.items
+            For i = LBound(zone) To UBound(zone)
+                d = LocationDistance(zone(i), otherLocation)
+                If d >= 0 And (bestD < 0 Or d < bestD) Then
+                    bestD = d
+                    bestP = zone(i)
+                End If
+            Next i
+            If bestD < 0 Then
+                why = who & " has an unknown distance from " & mZone.Describe("") & " - limit " & MetresText(mDistance)
+            Else
+                why = who & " is " & MetresText(bestD) & " from " & bestP & " - limit " & MetresText(mDistance)
+            End If
+            why = why & ", while " & subjectName & " (" & mSubject & ") is at " & subjectLocation
+        Case Else
+            why = who & " is on site while " & subjectName & " (" & mSubject & ") is at " & subjectLocation
+    End Select
+    ExplainPair = Ref & ": " & why & ". Rule: " & mSentence
+End Function
+
+' Why a single activity breaks a block rule
+Public Function ExplainBlock(ByVal activityName As String, ByVal location As String) As String
+    ExplainBlock = Ref & ": " & activityName & " (" & mSubject & ") is at " & location & ". Rule: " & mSentence
+End Function
+
+'------------------------------------------------------------------------------
+' Helpers
+'------------------------------------------------------------------------------
+Private Function WithinMatch(ByVal a As String, ByVal b As String) As ceMatchResult
+    Dim d As Double
+    d = LocationDistance(a, b)
+    If d < 0 Then
+        WithinMatch = ceMatchUnknown
+    ElseIf d <= mDistance Then
+        WithinMatch = ceMatchYes
+    End If
+End Function
+
+Private Function MetresText(ByVal d As Double) As String
+    If d < 0 Then
+        MetresText = "an unknown distance"
+    ElseIf d = Int(d) Then
+        MetresText = CStr(d) & " m"
+    Else
+        MetresText = Format$(d, "0.0") & " m"
+    End If
+End Function
+
+
+

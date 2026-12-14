@@ -1,0 +1,83 @@
+'==============================================================================
+' CEMatchSet - a set of names (locations or activity types) with a mode:
+'
+'     ceSetAll     every name        ("anywhere", "any other activity")
+'     ceSetOnly    the listed names  ("at Building 1 or Building 2")
+'     ceSetExcept  all but the listed names ("all activities except Inspection")
+'
+' Contains() is the single test every consumer should use. Names are compared
+' case-insensitively, ignoring leading and trailing spaces.
+' Read-only once built.
+'==============================================================================
+Option Explicit
+
+Private mMode As ceSetMode
+Private mItems As Object        ' Scripting.Dictionary, text compare
+
+Private Sub Class_Initialize()
+    Set mItems = CreateObject("Scripting.Dictionary")
+    mItems.CompareMode = vbTextCompare
+    mMode = ceSetAll
+End Sub
+
+Friend Sub Init(ByVal setMode As ceSetMode, ByVal delimitedList As String)
+    Dim names As Variant, i As Long
+    mMode = setMode
+    mItems.RemoveAll
+    If setMode = ceSetAll Then Exit Sub
+    names = SplitList(delimitedList)
+    For i = LBound(names) To UBound(names)
+        If Not mItems.Exists(names(i)) Then mItems.Add names(i), names(i)
+    Next i
+End Sub
+
+Public Property Get Mode() As ceSetMode
+    Mode = mMode
+End Property
+
+' True when the name is in the set
+Public Function Contains(ByVal name As String) As Boolean
+    Select Case mMode
+        Case ceSetOnly: Contains = mItems.Exists(Trim$(name))
+        Case ceSetExcept: Contains = Not mItems.Exists(Trim$(name))
+        Case Else: Contains = True
+    End Select
+End Function
+
+' The listed names (empty for ceSetAll). 0-based array.
+Public Property Get items() As Variant
+    If mItems.Count = 0 Then
+        items = Split(vbNullString, CE_LIST_DELIM)
+    Else
+        items = mItems.Keys
+    End If
+End Property
+
+Public Property Get Count() As Long
+    Count = mItems.Count
+End Property
+
+' The listed names as "A|B|C"
+Public Property Get ListText() As String
+    If mItems.Count > 0 Then ListText = Join(mItems.Keys, CE_LIST_DELIM)
+End Property
+
+' Plain English, e.g. Describe("anywhere") -> "anywhere", "Building 1 or Building 2",
+' "anywhere except Building 3"
+Public Function Describe(ByVal allText As String, Optional ByVal conj As String = "or") As String
+    Select Case mMode
+        Case ceSetOnly: Describe = NiceList(ListText, conj)
+        Case ceSetExcept: Describe = allText & " except " & NiceList(ListText, "or")
+        Case Else: Describe = allText
+    End Select
+End Function
+
+Public Function ModeCode() As String
+    Select Case mMode
+        Case ceSetOnly: ModeCode = "ONLY"
+        Case ceSetExcept: ModeCode = "EXCEPT"
+        Case Else: ModeCode = "ALL"
+    End Select
+End Function
+
+

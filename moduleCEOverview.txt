@@ -1,0 +1,260 @@
+'==============================================================================
+' Constraint Evaluation Engine - plain-English overviews
+'
+' ActivityOverview turns every rule that concerns one activity type into a
+' single description:
+'
+'   WELDING
+'   Where it may take place
+'     - Anywhere except Fuel Store.  [R0002]
+'   While Welding is under way
+'     - Drilling or Painting may not be at the same location.  [R0001, R0004]
+'     - No other activity except Inspection may be within 25 m.  [R0003]
+'   When Welding is at Building 1
+'     - Dry-Walling may not be at Building 2 or Building 3.  [R0005]
+'   Restrictions on Welding from other activity types
+'     - Welding may not be within 10 m of Drilling.  [R0009, Drilling]
+'
+' Rules with the same WHEN and WHERE are merged into one line, and every line
+' lists the rule IDs it came from.
+' RulebookOverview does this for every activity type and appends the
+' contradiction check.
+'==============================================================================
+Option Explicit
+
+Private Const BULLET As String = "   - "
+
+Public Function ActivityOverview(ByVal t As String, ByVal rules As Collection, _
+                                 Optional ByVal includeIncoming As Boolean = True) As String
+    Dim s As String, own As String, incoming As String, offIds As String, R As CERule, unknown As String
+
+    s = UCase$(t) & vbCrLf
+    s = s & "Where it may take place" & vbCrLf & BULLET & LocationLine(t, rules) & vbCrLf
+    own = OwnRuleLines(t, rules)
+    If Len(own) > 0 Then s = s & own
+
+    If includeIncoming Then
+        incoming = IncomingLines(t, rules)
+        If Len(incoming) > 0 Then s = s & "Restrictions on " & t & " from other activity types" & vbCrLf & incoming
+    End If
+
+    For Each R In rules
+        If Not R.Enabled And SameText(R.subjectType, t) Then offIds = ListAdd(offIds, R.RuleID)
+    Next R
+    If Len(offIds) > 0 Then s = s & "Switched off (ignored): " & NiceList(offIds, "and") & vbCrLf
+    unknown = UnknownNameLines(t, rules)
+    If Len(unknown) > 0 Then s = s & "Names not in the tables (these parts can never match)" & vbCrLf & unknown
+
+    If Len(own) = 0 And Len(incoming) = 0 And InStr(LocationLine(t, rules), "Anywhere (no") = 1 Then
+        s = s & BULLET & "No rules restrict " & t & " - it may take place anywhere, alongside anything." & vbCrLf
+    End If
+    ActivityOverview = s
+End Function
+
+Public Function RulebookOverview(ByVal rules As Collection) As String
+    Dim s As String, types As Variant, i As Long, R As CERule, nOn As Long, nOff As Long, used As String
+
+    For Each R In rules
+        If R.Enabled Then nOn = nOn + 1 Else nOff = nOff + 1
+        used = ListAdd(used, R.subjectType)
+    Next R
+
+    s = "RULEBOOK: " & nOn & " active rule" & IIf(nOn = 1, "", "s")
+    If nOff > 0 Then s = s & ", " & nOff & " switched off"
+    s = s & ", covering " & ListCount(used) & " activity type" & IIf(ListCount(used) = 1, "", "s") & "." & vbCrLf
+    s = s & "Rules apply only while two activities overlap in time." & vbCrLf & vbCrLf
+
+    types = TypeUniverse(rules)
+    For i = LBound(types) To UBound(types)
+        If ListContains(used, types(i)) Then
+            s = s & ActivityOverview(types(i), rules, False) & vbCrLf
+        End If
+    Next i
+    For i = LBound(types) To UBound(types)
+        If Not ListContains(used, types(i)) Then s = s & UCase$(types(i)) & ": no rules of its own." & vbCrLf
+    Next i
+
+    s = s & vbCrLf & "CONTRADICTION CHECK" & vbCrLf & ContradictionReport(rules)
+    RulebookOverview = s
+End Function
+
+'------------------------------------------------------------------------------
+' Where t may take place (from its block rules)
+'------------------------------------------------------------------------------
+Private Function LocationLine(ByVal t As String, ByVal rules As Collection) As String
+    Dim R As CERule, ids As String, blocked As String, hasOnly As Boolean
+    Dim locs As Variant, i As Long, allowed As String, ok As Boolean
+
+    For Each R In rules
+        If R.Enabled And R.Effect = ceBlockSelf And SameText(R.subjectType, t) Then
+            ids = ListAdd(ids, R.RuleID)
+            If R.LocMode = ceLocNotAt Then hasOnly = True
+        End If
+    Next R
+    If Len(ids) = 0 Then
+        LocationLine = "Anywhere (no location rules)."
+        Exit Function
+    End If
+
+    locs = LocationUniverse(rules)
+    For i = LBound(locs) To UBound(locs)
+        ok = True
+        For Each R In rules
+            If R.Enabled And R.Effect = ceBlockSelf And SameText(R.subjectType, t) Then
+                If R.ForbidsLocation(locs(i)) Then ok = False
+            End If
+        Next R
+        If ok Then allowed = ListAdd(allowed, locs(i)) Else blocked = ListAdd(blocked, locs(i))
+    Next i
+
+    If Len(allowed) = 0 Then
+        LocationLine = "NOWHERE - its location rules leave no allowed location (a contradiction)."
+    ElseIf hasOnly Then
+        LocationLine = "Only at " & NiceList(allowed, "or") & "."
+    Else
+        LocationLine = "Anywhere except " & NiceList(blocked, "or") & "."
+    End If
+    LocationLine = LocationLine & "  [" & JoinIds(ids) & "]"
+End Function
+
+'------------------------------------------------------------------------------
+' t's own prohibit / allow rules, grouped by WHEN, merged by WHERE
+'------------------------------------------------------------------------------
+Private Function OwnRuleLines(ByVal t As String, ByVal rules As Collection) As String
+    Dim groups As Object, gKey As Variant, R As CERule, s As String, g As Collection
+
+    Set groups = CreateObject("Scripting.Dictionary")
+    For Each R In rules
+        If R.Enabled And R.Effect <> ceBlockSelf And SameText(R.subjectType, t) Then
+            gKey = LocModeCode(R.LocMode) & "#" & LCase$(R.LocList)
+            If Not groups.Exists(gKey) Then groups.Add gKey, New Collection
+            Set g = groups(gKey)
+            g.Add R
+        End If
+    Next R
+
+    For Each gKey In groups.Keys
+        Set g = groups(gKey)
+        Set R = g(1)
+        Select Case R.LocMode
+            Case ceLocAt: s = s & "When " & t & " is at " & NiceList(R.LocList, "or") & vbCrLf
+            Case ceLocNotAt: s = s & "When " & t & " is anywhere except " & NiceList(R.LocList, "or") & vbCrLf
+            Case Else: s = s & "While " & t & " is under way" & vbCrLf
+        End Select
+        s = s & MergedLines(g)
+    Next gKey
+    OwnRuleLines = s
+End Function
+
+' One line per (effect, target mode, WHERE); "these activities" lists are merged
+Private Function MergedLines(ByVal group As Collection) As String
+    Dim lines As Object, k As Variant, R As CERule, rep As CERule, ids As Object, s As String
+
+    Set lines = CreateObject("Scripting.Dictionary")
+    Set ids = CreateObject("Scripting.Dictionary")
+    For Each R In group
+        k = EffectCode(R.Effect) & "#" & TargetModeCode(R.TargetMode) & "#" & ScopeCode(R.scope) & "#" & _
+            CStr(R.Distance) & "#" & LCase$(R.ScopeLocList)
+        If R.TargetMode = ceTargetExcept Then k = k & "#" & LCase$(R.TargetList)
+        If Not lines.Exists(k) Then
+            lines.Add k, R.Clone
+            ids.Add k, R.RuleID
+        Else
+            Set rep = lines(k)
+            rep.TargetList = MergeLists(rep.TargetList, R.TargetList)
+            ids(k) = ids(k) & CE_LIST_DELIM & R.RuleID
+        End If
+    Next R
+
+    For Each k In lines.Keys
+        Set rep = lines(k)
+        s = s & BULLET & OwnLine(rep) & "  [" & JoinIds(ids(k)) & "]" & vbCrLf
+    Next k
+    MergedLines = s
+End Function
+
+Private Function OwnLine(ByVal R As CERule) As String
+    Dim allow As Boolean, scope As String
+    allow = (R.Effect = ceAllow)
+    scope = R.ScopeText()
+    Select Case R.TargetMode
+        Case ceTargetAny
+            If allow Then
+                OwnLine = "Any other activity may be " & scope & " (guaranteed)."
+            Else
+                OwnLine = "No other activity may be " & scope & "."
+            End If
+        Case ceTargetExcept
+            If allow Then
+                OwnLine = "Any other activity except " & NiceList(R.TargetList, "or") & " may be " & scope & " (guaranteed)."
+            Else
+                OwnLine = "No other activity except " & NiceList(R.TargetList, "or") & " may be " & scope & "."
+            End If
+        Case Else
+            If allow Then
+                OwnLine = NiceList(R.TargetList, "and") & " may be " & scope & " (guaranteed)."
+            Else
+                OwnLine = NiceList(R.TargetList, "or") & " may not be " & scope & "."
+            End If
+    End Select
+End Function
+
+'------------------------------------------------------------------------------
+' Rules on other activity types that name t as a target, from t's viewpoint
+'------------------------------------------------------------------------------
+Private Function IncomingLines(ByVal t As String, ByVal rules As Collection) As String
+    Dim R As CERule, s As String, prefix As String, scope As String, verb As String
+    For Each R In rules
+        If R.Enabled And R.Effect <> ceBlockSelf And Not SameText(R.subjectType, t) Then
+            If R.TargetContains(t) Then
+                Select Case R.LocMode
+                    Case ceLocAt: prefix = "While " & R.subjectType & " is at " & NiceList(R.LocList, "or") & ", "
+                    Case ceLocNotAt: prefix = "While " & R.subjectType & " is anywhere except " & NiceList(R.LocList, "or") & ", "
+                    Case Else: prefix = ""
+                End Select
+                If R.scope = ceScopeAnywhere And Len(prefix) = 0 Then
+                    scope = "anywhere on site while " & R.subjectType & " is under way"
+                Else
+                    scope = R.ScopeText(R.subjectType)
+                End If
+                If R.Effect = ceAllow Then verb = " may be " Else verb = " may not be "
+                s = s & BULLET & Capitalise(prefix & t & verb & scope) & _
+                    IIf(R.Effect = ceAllow, " (guaranteed)", "") & ".  [" & R.RuleID & ", a " & R.subjectType & " rule]" & vbCrLf
+            End If
+        End If
+    Next R
+    IncomingLines = s
+End Function
+
+' One line per rule of t that names something missing from the tables
+Private Function UnknownNameLines(ByVal t As String, ByVal rules As Collection) As String
+    Dim R As CERule, types As Variant, locs As Variant, u As String, s As String
+    types = GetTypesSafe()
+    locs = GetLocationsSafe()
+    For Each R In rules
+        If SameText(R.subjectType, t) Then
+            u = DescribeUnknownNames(R, types, locs)
+            If Len(u) > 0 Then s = s & BULLET & R.RuleID & ": " & u & vbCrLf
+        End If
+    Next R
+    UnknownNameLines = s
+End Function
+
+'------------------------------------------------------------------------------
+' Helpers
+'------------------------------------------------------------------------------
+Private Function MergeLists(ByVal a As String, ByVal b As String) As String
+    Dim items As Variant, i As Long
+    items = SplitList(b)
+    For i = LBound(items) To UBound(items)
+        a = ListAdd(a, items(i))
+    Next i
+    MergeLists = a
+End Function
+
+Private Function JoinIds(ByVal ids As String) As String
+    JoinIds = Replace(ids, CE_LIST_DELIM, ", ")
+End Function
+
+
+

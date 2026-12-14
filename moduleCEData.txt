@@ -1,0 +1,227 @@
+'==============================================================================
+' Constraint Evaluation Engine - reference data from the workbook's tables
+'
+'   Activities_Table (sheet ActivityList), column "Activity"  -> activity types
+'   Locations_Table  (sheet LocationList), column "Location"  -> locations
+'
+' Distances between locations: LocationDistance is the engine's only way in.
+' It answers 0 m for the same location, otherwise asks
+' modCEDistance.DistanceBetweenLocations (your code) once per pair and caches
+' the answer.
+'==============================================================================
+Option Explicit
+
+Public Const CE_ACTIVITY_TABLE As String = "Activities_Table"
+Public Const CE_ACTIVITY_COLUMN As String = "Activity"
+Public Const CE_LOCATION_TABLE As String = "Locations_Table"
+Public Const CE_LOCATION_COLUMN As String = "Location"
+
+Private mDistances As Object        ' "a|b" (lower case, sorted) -> metres, or -1 for unknown
+
+'------------------------------------------------------------------------------
+' Distinct values (table order, blanks and duplicates removed), 0-based
+'------------------------------------------------------------------------------
+Public Function GetActivityTypes() As Variant
+    GetActivityTypes = TableColumnValues(CE_ACTIVITY_TABLE, CE_ACTIVITY_COLUMN)
+End Function
+
+Public Function GetLocations() As Variant
+    GetLocations = TableColumnValues(CE_LOCATION_TABLE, CE_LOCATION_COLUMN)
+End Function
+
+Public Function TableColumnValues(ByVal tableName As String, ByVal columnName As String) As Variant
+    Dim lo As ListObject, col As ListColumn
+
+    Set lo = FindTable(tableName)
+    If lo Is Nothing Then
+        Err.Raise vbObjectError + 513, "modCEData", "The table '" & tableName & "' was not found in this workbook."
+    End If
+
+    Set col = FindColumn(lo, columnName)
+    If col Is Nothing Then Set col = lo.ListColumns(1)
+
+    If col.DataBodyRange Is Nothing Then
+        TableColumnValues = CleanList(Empty)
+    Else
+        TableColumnValues = CleanList(col.DataBodyRange.value)
+    End If
+End Function
+
+' Column by header name (case-insensitive), or Nothing
+Public Function FindColumn(ByVal lo As ListObject, ByVal columnName As String) As ListColumn
+    Dim c As ListColumn
+    For Each c In lo.ListColumns
+        If StrComp(Trim$(c.name), columnName, vbTextCompare) = 0 Then
+            Set FindColumn = c
+            Exit Function
+        End If
+    Next c
+End Function
+
+Public Function FindTable(ByVal tableName As String) As ListObject
+    Dim ws As Worksheet, lo As ListObject
+    For Each ws In ThisWorkbook.Worksheets
+        For Each lo In ws.ListObjects
+            If StrComp(lo.name, tableName, vbTextCompare) = 0 Then
+                Set FindTable = lo
+                Exit Function
+            End If
+        Next lo
+    Next ws
+End Function
+
+'------------------------------------------------------------------------------
+' Distance in metres between two locations; -1 when unknown.
+' Same location = 0 m. Otherwise DistanceBetweenLocations (modCEDistance) is
+' asked once per pair; the answer is cached and treated as symmetric. An error
+' raised by it counts as "unknown" so the engine keeps working.
+'------------------------------------------------------------------------------
+Public Function LocationDistance(ByVal a As String, ByVal b As String) As Double
+    Dim key As String, d As Double
+
+    a = Trim$(a)
+    b = Trim$(b)
+    If SameText(a, b) Then Exit Function            ' 0
+
+    If StrComp(a, b, vbTextCompare) < 0 Then key = LCase$(a & "|" & b) Else key = LCase$(b & "|" & a)
+    If mDistances Is Nothing Then ClearDistanceCache
+    If mDistances.Exists(key) Then
+        LocationDistance = mDistances(key)
+        Exit Function
+    End If
+
+    d = AskDistance(a, b)
+    If d < 0 Then d = -1
+    mDistances.Add key, d
+    LocationDistance = d
+End Function
+
+' Forget cached distances (e.g. after the map changes). GetRuleSet and
+' ShowRuleBuilder do this automatically.
+Public Sub ClearDistanceCache()
+    Set mDistances = CreateObject("Scripting.Dictionary")
+End Sub
+
+Private Function AskDistance(ByVal a As String, ByVal b As String) As Double
+    On Error GoTo Failed
+    AskDistance = DistanceBetweenLocations(a, b)
+    Exit Function
+Failed:
+    Debug.Print "CE: DistanceBetweenLocations(" & a & ", " & b & ") raised error " & _
+                Err.Number & ": " & Err.Description & " - treated as unknown."
+    AskDistance = -1
+End Function
+
+'------------------------------------------------------------------------------
+' Names a rule uses that are missing from the reference tables.
+' One check, used by the form, the overview and the rule set alike.
+' An empty reference list (table missing or empty) means "cannot check": "".
+'------------------------------------------------------------------------------
+
+' Activity types (subject and targets) not in the reference list, as "A|B"
+Public Function UnknownTypes(ByVal R As CERule, ByVal types As Variant) As String
+    If UBound(types) < 0 Then Exit Function
+    UnknownTypes = NotIn(ListAdd("", R.subjectType), types, "")
+    If R.NeedsTargetList Then UnknownTypes = NotIn(R.TargetList, types, UnknownTypes)
+End Function
+
+' Locations (WHEN and WHERE) not in the reference list, as "A|B"
+Public Function UnknownLocations(ByVal R As CERule, ByVal locs As Variant) As String
+    If UBound(locs) < 0 Then Exit Function
+    If R.NeedsLocList Then UnknownLocations = NotIn(R.LocList, locs, "")
+    If R.NeedsScopeList Then UnknownLocations = NotIn(R.ScopeLocList, locs, UnknownLocations)
+End Function
+
+' Plain English, e.g. "location Building 9 (not in Locations_Table)"; "" if none
+Public Function DescribeUnknownNames(ByVal R As CERule, ByVal types As Variant, ByVal locs As Variant) As String
+    Dim t As String, l As String, s As String
+    t = UnknownTypes(R, types)
+    l = UnknownLocations(R, locs)
+    If Len(t) > 0 Then
+        s = "activity type" & IIf(ListCount(t) > 1, "s ", " ") & NiceList(t, "and") & " (not in " & CE_ACTIVITY_TABLE & ")"
+    End If
+    If Len(l) > 0 Then
+        If Len(s) > 0 Then s = s & "; "
+        s = s & "location" & IIf(ListCount(l) > 1, "s ", " ") & NiceList(l, "and") & " (not in " & CE_LOCATION_TABLE & ")"
+    End If
+    DescribeUnknownNames = s
+End Function
+
+' True if name is in the reference list (case-insensitive)
+Public Function InList(ByVal name As String, ByVal reference As Variant) As Boolean
+    Dim i As Long
+    For i = LBound(reference) To UBound(reference)
+        If SameText(CStr(reference(i)), name) Then
+            InList = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function NotIn(ByVal lst As String, ByVal reference As Variant, ByVal acc As String) As String
+    Dim items As Variant, i As Long
+    items = SplitList(lst)
+    For i = LBound(items) To UBound(items)
+        If Not InList(items(i), reference) Then acc = ListAdd(acc, items(i))
+    Next i
+    NotIn = acc
+End Function
+
+'------------------------------------------------------------------------------
+' Every location / activity type known to the tables or mentioned by a rule
+'------------------------------------------------------------------------------
+Public Function LocationUniverse(ByVal rules As Collection) As Variant
+    Dim s As String, R As CERule, v As Variant, i As Long
+    v = GetLocationsSafe()
+    For i = LBound(v) To UBound(v)
+        s = ListAdd(s, CStr(v(i)))
+    Next i
+    For Each R In rules
+        s = AddAll(s, R.LocList)
+        s = AddAll(s, R.ScopeLocList)
+    Next R
+    LocationUniverse = SplitList(s)
+End Function
+
+Public Function TypeUniverse(ByVal rules As Collection) As Variant
+    Dim s As String, R As CERule, v As Variant, i As Long
+    v = GetTypesSafe()
+    For i = LBound(v) To UBound(v)
+        s = ListAdd(s, CStr(v(i)))
+    Next i
+    For Each R In rules
+        s = ListAdd(s, R.subjectType)
+        s = AddAll(s, R.TargetList)
+    Next R
+    TypeUniverse = SplitList(s)
+End Function
+
+Private Function AddAll(ByVal s As String, ByVal more As String) As String
+    Dim items As Variant, i As Long
+    items = SplitList(more)
+    For i = LBound(items) To UBound(items)
+        s = ListAdd(s, items(i))
+    Next i
+    AddAll = s
+End Function
+
+' Locations_Table values, or an empty array if the table is missing
+Public Function GetLocationsSafe() As Variant
+    If FindTable(CE_LOCATION_TABLE) Is Nothing Then
+        GetLocationsSafe = Split(vbNullString, CE_LIST_DELIM)
+    Else
+        GetLocationsSafe = GetLocations()
+    End If
+End Function
+
+' Activities_Table values, or an empty array if the table is missing
+Public Function GetTypesSafe() As Variant
+    If FindTable(CE_ACTIVITY_TABLE) Is Nothing Then
+        GetTypesSafe = Split(vbNullString, CE_LIST_DELIM)
+    Else
+        GetTypesSafe = GetActivityTypes()
+    End If
+End Function
+
+
+

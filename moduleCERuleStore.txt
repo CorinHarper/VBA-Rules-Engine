@@ -1,0 +1,193 @@
+'==============================================================================
+' Constraint Evaluation Engine - rule storage on the CE_Rules sheet
+'
+' One row per rule. Columns are found by header name when loading, so the
+' column order can change without breaking anything. "Rule (plain English)"
+' and "Kind" are written on every save for people to read; they are ignored
+' when loading.
+'==============================================================================
+Option Explicit
+
+Public Const CE_RULES_SHEET As String = "CE_Rules"
+
+Private Function Headers() As Variant
+    Headers = Array("RuleID", "Enabled", "ActivityType", "Rule (plain English)", "Kind", _
+                    "WhenMode", "WhenLocations", "Effect", "TargetMode", "TargetActivities", _
+                    "WhereMode", "DistanceM", "WhereLocations", "Note", "Modified")
+End Function
+
+'------------------------------------------------------------------------------
+' Load all rules, keyed by RuleID. Returns an empty collection if there are none.
+'------------------------------------------------------------------------------
+Public Function LoadRules() As Collection
+    Dim col As Collection, ws As Worksheet, data As Variant, idx As Object
+    Dim R As Long, c As Long, lastRow As Long, lastCol As Long, rule As CERule, id As String
+    Dim seen As Object
+
+    Set col = New Collection
+    Set LoadRules = col
+
+    Set ws = FindSheet(CE_RULES_SHEET)
+    If ws Is Nothing Then Exit Function
+
+    lastRow = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+    lastCol = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+    If lastRow < 2 Or lastCol < 2 Then Exit Function
+
+    data = ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol)).value
+
+    Set idx = CreateObject("Scripting.Dictionary")
+    idx.CompareMode = vbTextCompare
+    For c = 1 To lastCol
+        If Not idx.Exists(Trim$(SafeStr(data(1, c)))) Then idx.Add Trim$(SafeStr(data(1, c))), c
+    Next c
+    If Not idx.Exists("RuleID") Then Exit Function
+
+    Set seen = CreateObject("Scripting.Dictionary")
+    seen.CompareMode = vbTextCompare
+    For R = 2 To UBound(data, 1)
+        id = Trim$(Cell(data, R, idx, "RuleID"))
+        If Len(id) > 0 Then
+            Set rule = New CERule
+            rule.RuleID = id
+            rule.Enabled = (UCase$(Left$(Cell(data, R, idx, "Enabled"), 1)) <> "N")
+            rule.subjectType = Trim$(Cell(data, R, idx, "ActivityType"))
+            rule.LocMode = LocModeFromCode(Cell(data, R, idx, "WhenMode"))
+            rule.LocList = Cell(data, R, idx, "WhenLocations")
+            rule.Effect = EffectFromCode(Cell(data, R, idx, "Effect"))
+            rule.TargetMode = TargetModeFromCode(Cell(data, R, idx, "TargetMode"))
+            rule.TargetList = Cell(data, R, idx, "TargetActivities")
+            rule.scope = ScopeFromCode(Cell(data, R, idx, "WhereMode"))
+            rule.ScopeLocList = Cell(data, R, idx, "WhereLocations")
+            rule.Note = Cell(data, R, idx, "Note")
+            If IsNumeric(Cell(data, R, idx, "DistanceM")) Then rule.Distance = CDbl(Cell(data, R, idx, "DistanceM"))
+            If IsDate(Cell(data, R, idx, "Modified")) Then rule.Modified = CDate(Cell(data, R, idx, "Modified"))
+
+            If seen.Exists(id) Then
+                Debug.Print "CE warning: duplicate RuleID '" & id & "' on row " & R & " was skipped."
+            Else
+                seen.Add id, True
+                col.Add rule, rule.RuleID
+            End If
+        End If
+    Next R
+End Function
+
+'------------------------------------------------------------------------------
+' Write all rules to the CE_Rules sheet (replaces its contents)
+'------------------------------------------------------------------------------
+Public Sub SaveRules(ByVal rules As Collection)
+    Dim ws As Worksheet, out() As Variant, h As Variant
+    Dim R As Long, c As Long, nCols As Long, rule As CERule
+
+    Set ws = EnsureSheet()
+    If ws.ProtectContents Then
+        Err.Raise vbObjectError + 514, "modCERuleStore", "The '" & CE_RULES_SHEET & "' sheet is protected."
+    End If
+    h = Headers()
+    nCols = UBound(h) + 1
+
+    ReDim out(1 To rules.Count + 1, 1 To nCols)
+    For c = 1 To nCols
+        out(1, c) = h(c - 1)
+    Next c
+
+    R = 1
+    For Each rule In rules
+        R = R + 1
+        out(R, 1) = rule.RuleID
+        out(R, 2) = IIf(rule.Enabled, "Yes", "No")
+        out(R, 3) = rule.subjectType
+        out(R, 4) = rule.Sentence
+        out(R, 5) = rule.Kind
+        out(R, 6) = LocModeCode(rule.LocMode)
+        out(R, 7) = rule.LocList
+        out(R, 8) = EffectCode(rule.Effect)
+        If rule.UsesTargets Then out(R, 9) = TargetModeCode(rule.TargetMode) Else out(R, 9) = ""
+        out(R, 10) = rule.TargetList
+        If rule.UsesScope Then out(R, 11) = ScopeCode(rule.scope) Else out(R, 11) = ""
+        If rule.UsesDistance Then out(R, 12) = rule.Distance Else out(R, 12) = ""
+        out(R, 13) = rule.ScopeLocList
+        out(R, 14) = rule.Note
+        If rule.Modified > 0 Then out(R, 15) = rule.Modified Else out(R, 15) = ""
+    Next rule
+
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    ws.Cells.Clear
+    ws.Range(ws.Cells(1, 1), ws.Cells(1, 11)).EntireColumn.NumberFormat = "@"
+    ws.Columns(12).NumberFormat = "General"
+    ws.Range(ws.Cells(1, 13), ws.Cells(1, 14)).EntireColumn.NumberFormat = "@"
+    ws.Columns(15).NumberFormat = "yyyy-mm-dd hh:mm"
+
+    ws.Range(ws.Cells(1, 1), ws.Cells(R, nCols)).value = out
+
+    With ws.Range(ws.Cells(1, 1), ws.Cells(1, nCols))
+        .Font.bold = True
+        .Font.Color = RGB(255, 255, 255)
+        .Interior.Color = RGB(31, 78, 121)
+    End With
+    ws.Columns.ColumnWidth = 14
+    ws.Columns(1).ColumnWidth = 8
+    ws.Columns(2).ColumnWidth = 8
+    ws.Columns(3).ColumnWidth = 18
+    ws.Columns(4).ColumnWidth = 70
+    ws.Columns(4).WrapText = True
+    ws.Columns(14).ColumnWidth = 30
+    ws.Columns(15).ColumnWidth = 16
+    ws.Range(ws.Cells(1, 1), ws.Cells(R, nCols)).VerticalAlignment = xlTop
+    If R > 1 Then ws.Range(ws.Cells(1, 1), ws.Cells(R, nCols)).AutoFilter
+End Sub
+
+'------------------------------------------------------------------------------
+' Next free id: R0001, R0002, ...
+'------------------------------------------------------------------------------
+Public Function NextRuleId(ByVal rules As Collection) As String
+    Dim rule As CERule, n As Long, maxN As Long, digits As String
+    For Each rule In rules
+        digits = Mid$(rule.RuleID, 2)
+        If UCase$(Left$(rule.RuleID, 1)) = "R" And IsNumeric(digits) Then
+            n = CLng(digits)
+            If n > maxN Then maxN = n
+        End If
+    Next rule
+    NextRuleId = "R" & Format$(maxN + 1, "0000")
+End Function
+
+'------------------------------------------------------------------------------
+' Helpers
+'------------------------------------------------------------------------------
+Private Function Cell(ByVal data As Variant, ByVal R As Long, ByVal idx As Object, ByVal header As String) As String
+    If idx.Exists(header) Then Cell = SafeStr(data(R, idx(header)))
+End Function
+
+Private Function FindSheet(ByVal sheetName As String) As Worksheet
+    Dim ws As Worksheet
+    For Each ws In ThisWorkbook.Worksheets
+        If StrComp(ws.name, sheetName, vbTextCompare) = 0 Then
+            Set FindSheet = ws
+            Exit Function
+        End If
+    Next ws
+End Function
+
+Private Function EnsureSheet() As Worksheet
+    Dim ws As Worksheet, prev As Object
+    Set ws = FindSheet(CE_RULES_SHEET)
+    If ws Is Nothing Then
+        Set prev = ActiveSheet
+        Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+        ws.name = CE_RULES_SHEET
+        If Not prev Is Nothing Then
+            If prev.parent Is ThisWorkbook Then prev.Activate
+        End If
+    End If
+    Set EnsureSheet = ws
+End Function
+
+Private Function SafeStr(ByVal v As Variant) As String
+    If isError(v) Or IsNull(v) Or IsEmpty(v) Then Exit Function
+    SafeStr = CStr(v)
+End Function
+
+
+

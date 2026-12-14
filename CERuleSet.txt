@@ -1,0 +1,354 @@
+'==============================================================================
+' CERuleSet - the rule builder's output (one of the two inputs to violation
+' finding; ActivityData is the other). A compiled, read-only snapshot of every
+' enabled, complete rule, organised around the two questions a violation
+' finder asks about the activities that are active at the same time:
+'
+'   1. For one activity A:
+'        BlockRulesFor(A.Type)          rules that forbid A's type at some locations
+'          -> spec.BlocksPlacement(A.Type, A.Location)
+'
+'   2. For each ordered pair of different activities (A, B):
+'        RulesBetween(A.Type, B.Type)   the restrictions that could apply, with A
+'                                       as the subject and B as the other activity
+'          -> spec.AppliesToPair(A.Type, A.Location, B.Type, B.Location)
+'
+'   Report with spec.ExplainBlock / spec.ExplainPair. De-duplicate pair findings
+'   with spec.PairKey(A.Id, B.Id): the same two activities can break one rule
+'   in both orders.
+'
+' The set holds no dates or times and never sees ActivityData. Switched-off
+' and incomplete rules are left out (see SkippedRules / Problems).
+'==============================================================================
+Option Explicit
+
+Private mRules As Collection        ' every CERuleSpec, in rule-ID order
+Private mById As Object             ' RuleID -> CERuleSpec
+Private mRestrictions As Collection ' prohibit + block specs
+Private mPairBySubject As Object    ' activity type -> Collection of pair rules (prohibit + allow)
+Private mBlockBySubject As Object   ' activity type -> Collection of block rules
+Private mBetween As Object          ' "subject|other" -> Collection (cache for RulesBetween)
+Private mBetweenAll As Object       ' same, including allow rules
+Private mProblems As Collection
+Private mWarnings As Collection
+Private mSkipped As Collection
+Private mCreated As Date
+Private mFingerprint As String
+Private mMaxDistance As Double
+Private mNeedsDistances As Boolean
+Private mTypes As Variant
+Private mLocs As Variant
+
+Private Sub Class_Initialize()
+    Set mRules = New Collection
+    Set mRestrictions = New Collection
+    Set mById = NewDict()
+    Set mPairBySubject = NewDict()
+    Set mBlockBySubject = NewDict()
+    Set mBetween = NewDict()
+    Set mBetweenAll = NewDict()
+    Set mProblems = New Collection
+    Set mWarnings = New Collection
+    Set mSkipped = New Collection
+    mTypes = Split(vbNullString, CE_LIST_DELIM)
+    mLocs = Split(vbNullString, CE_LIST_DELIM)
+End Sub
+
+'------------------------------------------------------------------------------
+' Build from stored rules (called by GetRuleSet)
+'------------------------------------------------------------------------------
+Friend Sub Build(ByVal source As Collection, ByVal activityTypes As Variant, ByVal locations As Variant)
+    Dim R As CERule, spec As CERuleSpec, msg As String, c As Variant, sigs As String, unknown As String
+
+    mCreated = Now
+    mTypes = activityTypes
+    mLocs = locations
+
+    For Each R In source
+        If Not R.Enabled Then
+            mSkipped.Add R.RuleID & " is switched off."
+        Else
+            msg = R.Validate()
+            If Len(msg) > 0 Then
+                mProblems.Add R.RuleID & " is incomplete, so it was left out: " & msg
+            Else
+                Set spec = New CERuleSpec
+                spec.Init R
+                mRules.Add spec
+                mById.Add spec.RuleID, spec
+                If spec.IsRestriction Then mRestrictions.Add spec
+                If spec.IsBlock Then
+                    AddToIndex mBlockBySubject, spec
+                Else
+                    AddToIndex mPairBySubject, spec
+                End If
+                If spec.NeedsDistance Then
+                    mNeedsDistances = True
+                    If spec.DistanceM > mMaxDistance Then mMaxDistance = spec.DistanceM
+                End If
+                unknown = DescribeUnknownNames(R, mTypes, mLocs)
+                If Len(unknown) > 0 Then
+                    mWarnings.Add R.RuleID & " names " & unknown & " - those parts can never match activity data."
+                End If
+                sigs = sigs & R.Signature(False) & ";"
+            End If
+        End If
+    Next R
+
+    For Each c In AllContradictions(source)
+        mProblems.Add "Contradiction: " & c
+    Next c
+
+    If mNeedsDistances Then CheckDistanceSource
+
+    mFingerprint = MakeFingerprint(sigs)
+End Sub
+
+'==============================================================================
+' THE TWO QUESTIONS
+'==============================================================================
+
+' Block rules for this activity type: test each with BlocksPlacement.
+' (Every block rule is a restriction.) Empty collection if none.
+Public Function BlockRulesFor(ByVal activityType As String) As Collection
+    Set BlockRulesFor = FromIndex(mBlockBySubject, activityType)
+End Function
+
+' Pair rules that could apply with an activity of subjectType as the subject
+' and an activity of otherType as the other activity: the subject and target
+' types already match, so only the locations remain to be tested, with
+' AppliesToPair. Restrictions only, unless includeAllowRules.
+' Cached: call it as often as you like; do not modify the collection returned.
+Public Function RulesBetween(ByVal subjectType As String, ByVal otherType As String, _
+                             Optional ByVal includeAllowRules As Boolean = False) As Collection
+    Dim cache As Object, key As String, c As Collection, s As CERuleSpec
+
+    If includeAllowRules Then Set cache = mBetweenAll Else Set cache = mBetween
+    key = Trim$(subjectType) & "|" & Trim$(otherType)
+    If cache.Exists(key) Then
+        Set RulesBetween = cache(key)
+        Exit Function
+    End If
+
+    Set c = New Collection
+    If mPairBySubject.Exists(Trim$(subjectType)) Then
+        For Each s In mPairBySubject(Trim$(subjectType))
+            If s.Targets.Contains(otherType) And (includeAllowRules Or s.IsRestriction) Then c.Add s
+        Next s
+    End If
+    cache.Add key, c
+    Set RulesBetween = c
+End Function
+
+'==============================================================================
+' Other views of the rules
+'==============================================================================
+Public Property Get Count() As Long
+    Count = mRules.Count
+End Property
+
+' Rule by position (1-based) or by RuleID; Nothing if there is no such rule
+Public Function item(ByVal indexOrId As Variant) As CERuleSpec
+    If VarType(indexOrId) = vbString Then
+        If mById.Exists(Trim$(indexOrId)) Then Set item = mById(Trim$(indexOrId))
+    ElseIf IsNumeric(indexOrId) Then
+        If indexOrId >= 1 And indexOrId <= mRules.Count Then Set item = mRules(CLng(indexOrId))
+    End If
+End Function
+
+' Every compiled rule, including allow rules (a copy)
+Public Function AllRules() As Collection
+    Set AllRules = CopyOf(mRules)
+End Function
+
+' Every prohibit and block rule - the rules that can be broken (a copy)
+Public Function Restrictions() As Collection
+    Set Restrictions = CopyOf(mRestrictions)
+End Function
+
+' Prohibit and allow rules whose subject is this activity type (a copy)
+Public Function PairRulesFor(ByVal activityType As String) As Collection
+    Set PairRulesFor = FromIndex(mPairBySubject, activityType)
+End Function
+
+' Activity types that own at least one rule
+Public Function SubjectTypes() As Variant
+    Dim s As CERuleSpec, lst As String
+    For Each s In mRules
+        lst = ListAdd(lst, s.subjectType)
+    Next s
+    SubjectTypes = SplitList(lst)
+End Function
+
+'==============================================================================
+' Health
+'==============================================================================
+
+' False when there are contradictions or incomplete rules: do not trust
+' results produced from an unusable set.
+Public Property Get IsUsable() As Boolean
+    IsUsable = (mProblems.Count = 0)
+End Property
+
+Public Property Get Problems() As Collection
+    Set Problems = CopyOf(mProblems)
+End Property
+
+' Not fatal: e.g. a rule names a location that is not in Locations_Table
+Public Property Get Warnings() As Collection
+    Set Warnings = CopyOf(mWarnings)
+End Property
+
+Public Property Get SkippedRules() As Collection
+    Set SkippedRules = CopyOf(mSkipped)
+End Property
+
+'==============================================================================
+' Context
+'==============================================================================
+Public Property Get CreatedAt() As Date
+    CreatedAt = mCreated
+End Property
+
+' Changes whenever the rules' logic changes; quote it in reports
+Public Property Get Fingerprint() As String
+    Fingerprint = mFingerprint
+End Property
+
+Public Property Get NeedsDistances() As Boolean
+    NeedsDistances = mNeedsDistances
+End Property
+
+' Largest "within X m" in any rule (0 if none)
+Public Property Get MaxDistanceM() As Double
+    MaxDistanceM = mMaxDistance
+End Property
+
+' The reference lists the rules were checked against
+Public Property Get activityTypes() As Variant
+    activityTypes = mTypes
+End Property
+
+Public Property Get locations() As Variant
+    locations = mLocs
+End Property
+
+'==============================================================================
+' Output
+'==============================================================================
+Public Function Summary() As String
+    Dim s As String, nBlock As Long, spec As CERuleSpec
+    For Each spec In mRules
+        If spec.IsBlock Then nBlock = nBlock + 1
+    Next spec
+    s = "Rule set " & mFingerprint & " built " & Format$(mCreated, "yyyy-mm-dd hh:nn") & vbCrLf & _
+        mRules.Count & " rule" & IIf(mRules.Count = 1, "", "s") & " in use: " & mRestrictions.Count & _
+        " restriction" & IIf(mRestrictions.Count = 1, "", "s") & " (" & nBlock & " block, " & _
+        (mRestrictions.Count - nBlock) & " pair) and " & (mRules.Count - mRestrictions.Count) & " allowance" & _
+        IIf(mRules.Count - mRestrictions.Count = 1, "", "s")
+    If mSkipped.Count > 0 Then s = s & "; " & mSkipped.Count & " switched off"
+    s = s & "." & vbCrLf
+    If mNeedsDistances Then
+        s = s & "Distance rules present (largest " & mMaxDistance & " m): distances come from DistanceBetweenLocations (modCEDistance)." & vbCrLf
+    End If
+    If mProblems.Count = 0 Then
+        s = s & "Usable: no contradictions or incomplete rules." & vbCrLf
+    Else
+        s = s & vbCrLf & "NOT USABLE - " & mProblems.Count & " problem" & IIf(mProblems.Count = 1, "", "s") & ":" & _
+            vbCrLf & JoinItems(mProblems, vbCrLf) & vbCrLf
+    End If
+    If mWarnings.Count > 0 Then
+        s = s & vbCrLf & "Warnings:" & vbCrLf & JoinItems(mWarnings, vbCrLf) & vbCrLf
+    End If
+    Summary = s
+End Function
+
+' One row per rule, with a header row: a flat view for sheets or debugging
+Public Function ToArray() As Variant
+    Dim out() As Variant, h As Variant, R As Long, c As Long, s As CERuleSpec
+    h = Array("RuleID", "ActivityType", "Effect", "Restriction", "Kind", "WhenMode", "WhenLocations", _
+              "TargetMode", "TargetActivities", "Placement", "DistanceM", "ZoneLocations", "Rule", "Note")
+    ReDim out(1 To mRules.Count + 1, 1 To UBound(h) + 1)
+    For c = 0 To UBound(h)
+        out(1, c + 1) = h(c)
+    Next c
+    R = 1
+    For Each s In mRules
+        R = R + 1
+        out(R, 1) = s.RuleID
+        out(R, 2) = s.subjectType
+        out(R, 3) = EffectCode(s.Effect)
+        out(R, 4) = IIf(s.IsRestriction, "Yes", "No")
+        out(R, 5) = s.Kind
+        out(R, 6) = s.WhenLocations.ModeCode
+        out(R, 7) = s.WhenLocations.ListText
+        If s.IsPairRule Then
+            out(R, 8) = s.Targets.ModeCode
+            out(R, 9) = s.Targets.ListText
+            out(R, 10) = ScopeCode(s.Placement)
+            If s.NeedsDistance Then out(R, 11) = s.DistanceM
+            out(R, 12) = s.ZoneLocations.ListText
+        End If
+        out(R, 13) = s.Sentence
+        out(R, 14) = s.Note
+    Next s
+    ToArray = out
+End Function
+
+'==============================================================================
+' Helpers
+'==============================================================================
+Private Sub AddToIndex(ByVal idx As Object, ByVal spec As CERuleSpec)
+    Dim c As Collection
+    If Not idx.Exists(spec.subjectType) Then idx.Add spec.subjectType, New Collection
+    Set c = idx(spec.subjectType)
+    c.Add spec
+End Sub
+
+Private Function FromIndex(ByVal idx As Object, ByVal key As String) As Collection
+    If idx.Exists(Trim$(key)) Then
+        Set FromIndex = CopyOf(idx(Trim$(key)))
+    Else
+        Set FromIndex = New Collection
+    End If
+End Function
+
+Private Function CopyOf(ByVal c As Collection) As Collection
+    Dim res As Collection, x As Variant
+    Set res = New Collection
+    For Each x In c
+        res.Add x
+    Next x
+    Set CopyOf = res
+End Function
+
+Private Function NewDict() As Object
+    Set NewDict = CreateObject("Scripting.Dictionary")
+    NewDict.CompareMode = vbTextCompare
+End Function
+
+' Distance rules need DistanceBetweenLocations (modCEDistance) to answer.
+' Ask it about one pair of different locations; warn if it cannot.
+Private Sub CheckDistanceSource()
+    Dim d As Double
+    If UBound(mLocs) - LBound(mLocs) < 1 Then Exit Sub
+    d = LocationDistance(mLocs(LBound(mLocs)), mLocs(LBound(mLocs) + 1))
+    If d < 0 Then
+        mWarnings.Add "Rules use distances, but DistanceBetweenLocations (modCEDistance) gave no distance from " & _
+                      mLocs(LBound(mLocs)) & " to " & mLocs(LBound(mLocs) + 1) & ". Until it does, every " & _
+                      "'within X m' question about two different locations is answered ceMatchUnknown."
+    End If
+End Sub
+
+' Short, stable checksum of the rules' logic (not cryptographic)
+Private Function MakeFingerprint(ByVal s As String) As String
+    Dim h As Double, i As Long
+    For i = 1 To Len(s)
+        h = h * 31 + AscW(Mid$(s, i, 1))
+        h = h - Int(h / 2147483647#) * 2147483647#
+    Next i
+    MakeFingerprint = "CE-" & Right$("00000000" & Hex$(CLng(h)), 8)
+End Function
+
+
+

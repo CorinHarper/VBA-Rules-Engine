@@ -1,0 +1,291 @@
+'==============================================================================
+' Constraint Evaluation Engine - contradiction checking (design time)
+'
+' Rules never override one another, so contradictory rules must not coexist.
+' Two kinds of contradiction are detected:
+'
+' 1. CLASH. An ALLOW rule and a PROHIBIT rule cover the same situation: the
+'    same two activity types at the same two locations, at the same time.
+'    Example: R0001 "When Welding occurs anywhere, prohibit any other activity
+'    at the same location" against "When Welding occurs anywhere, allow
+'    Inspection at the same location". Fix: give R0001 the exception
+'    "all activities except Inspection".
+'
+' 2. LOCATION DEAD-END. Block rules leave an activity type with nowhere it may
+'    take place, or a rule's WHEN clause names only locations where that
+'    activity type is not allowed, so the rule could never apply.
+'
+' Prohibit and block rules never contradict each other: they add up. Block
+' rules are about where ONE activity may be; allow and prohibit rules are about
+' TWO activities together, so a block rule does not clash with an allowance.
+'
+' Matching uses CERuleSpec, the same compiled form a violation-finding
+' procedure receives, so design-time checks and evaluation always agree.
+' Distances come from DistanceBetweenLocations (modCEDistance), via
+' modCEData.LocationDistance. When a clash depends on an unknown distance it is
+' reported as POSSIBLE.
+'==============================================================================
+Option Explicit
+
+Private mLocs As Variant        ' location universe for the current check
+Private mTypes As Variant       ' activity type universe for the current check
+
+'------------------------------------------------------------------------------
+' Contradictions between candidate and the other ENABLED, complete rules.
+' Returns plain-English descriptions (empty collection = none).
+' The candidate is treated as enabled even if it is currently switched off.
+'------------------------------------------------------------------------------
+Public Function FindContradictions(ByVal candidate As CERule, ByVal rules As Collection) As Collection
+    Dim res As Collection, active As Collection, specs As Collection
+    Dim cand As CERuleSpec, s As CERuleSpec, W As String, i As Long
+
+    Set res = New Collection
+    Set active = ActiveRulesWith(candidate, rules)
+    Set specs = Compile(active)
+    Set cand = specs(specs.Count)               ' candidate is added last
+    PrepareUniverse active
+
+    For i = 1 To specs.Count - 1
+        Set s = specs(i)
+        W = ClashWitness(cand, s)
+        If Len(W) > 0 Then
+            res.Add s.Ref & " (" & s.subjectType & "):  " & s.Sentence & vbCrLf & "      Clash: " & W
+        End If
+    Next i
+
+    AddLocationIssues res, specs, cand.subjectType, cand
+    Set FindContradictions = res
+End Function
+
+'------------------------------------------------------------------------------
+' Every contradiction among the enabled, complete rules
+'------------------------------------------------------------------------------
+Public Function ContradictionReport(ByVal rules As Collection) As String
+    Dim items As Collection
+    Set items = AllContradictions(rules)
+    If items.Count = 0 Then
+        ContradictionReport = "No contradictions found among the enabled rules."
+    Else
+        ContradictionReport = items.Count & " contradiction" & IIf(items.Count = 1, "", "s") & _
+                              " found:" & vbCrLf & vbCrLf & JoinItems(items, vbCrLf & vbCrLf)
+    End If
+End Function
+
+Public Function AllContradictions(ByVal rules As Collection) As Collection
+    Dim res As Collection, active As Collection, specs As Collection
+    Dim i As Long, j As Long, a As CERuleSpec, b As CERuleSpec, W As String, Done As Object
+
+    Set res = New Collection
+    Set active = ActiveRulesWith(Nothing, rules)
+    Set specs = Compile(active)
+    PrepareUniverse active
+
+    For i = 1 To specs.Count
+        Set a = specs(i)
+        For j = i + 1 To specs.Count
+            Set b = specs(j)
+            W = ClashWitness(a, b)
+            If Len(W) > 0 Then
+                res.Add a.Ref & " (" & a.subjectType & "):  " & a.Sentence & vbCrLf & _
+                        b.Ref & " (" & b.subjectType & "):  " & b.Sentence & vbCrLf & _
+                        "      Clash: " & W
+            End If
+        Next j
+    Next i
+
+    Set Done = CreateObject("Scripting.Dictionary")
+    Done.CompareMode = vbTextCompare
+    For Each a In specs
+        If Not Done.Exists(a.subjectType) Then
+            Done.Add a.subjectType, True
+            AddLocationIssues res, specs, a.subjectType, Nothing
+        End If
+    Next a
+    Set AllContradictions = res
+End Function
+
+Public Function JoinItems(ByVal items As Collection, ByVal sep As String, Optional ByVal maxItems As Long = 0) As String
+    Dim i As Long, s As String, n As Long
+    n = items.Count
+    If maxItems > 0 And n > maxItems Then n = maxItems
+    For i = 1 To n
+        If i > 1 Then s = s & sep
+        s = s & items(i)
+    Next i
+    If n < items.Count Then s = s & sep & "...and " & (items.Count - n) & " more."
+    JoinItems = s
+End Function
+
+'==============================================================================
+' Clash search
+'==============================================================================
+
+' Does spec cover the unordered pair {tA at lA, tB at lB}, in either direction?
+Private Function PairStatus(ByVal s As CERuleSpec, ByVal tA As String, ByVal lA As String, _
+                            ByVal tB As String, ByVal lB As String) As Long
+    PairStatus = MaxTri(s.AppliesToPair(tA, lA, tB, lB), s.AppliesToPair(tB, lB, tA, lA))
+End Function
+
+' "" if a and b never cover the same situation in opposite ways; otherwise one
+' situation where they do
+Private Function ClashWitness(ByVal a As CERuleSpec, ByVal b As CERuleSpec) As String
+    Dim allowR As CERuleSpec, otherR As CERuleSpec
+    Dim iA As Long, iT As Long, iB As Long, sAllow As Long, s As Long, best As Long
+    Dim tA As String, lA As String, tB As String, lB As String
+    Dim wLA As String, wTB As String, wLB As String
+
+    If a.Effect = ceAllow And b.Effect = ceProhibit Then
+        Set allowR = a
+        Set otherR = b
+    ElseIf b.Effect = ceAllow And a.Effect = ceProhibit Then
+        Set allowR = b
+        Set otherR = a
+    Else
+        Exit Function
+    End If
+
+    ' Any situation the allow rule covers has an activity of its subject type
+    ' in the subject role: call it A. B ranges over everything else.
+    tA = allowR.subjectType
+    For iA = LBound(mLocs) To UBound(mLocs)
+        lA = mLocs(iA)
+        If allowR.WhenLocations.Contains(lA) Then
+            For iT = LBound(mTypes) To UBound(mTypes)
+                tB = mTypes(iT)
+                If allowR.Targets.Contains(tB) Then
+                    For iB = LBound(mLocs) To UBound(mLocs)
+                        lB = mLocs(iB)
+                        sAllow = allowR.AppliesToPair(tA, lA, tB, lB)
+                        If sAllow > CE_NO Then
+                            s = MinTri(sAllow, PairStatus(otherR, tA, lA, tB, lB))
+                            If s > best Then
+                                best = s
+                                wLA = lA: wTB = tB: wLB = lB
+                                If best = CE_YES Then GoTo Found
+                            End If
+                        End If
+                    Next iB
+                End If
+            Next iT
+        End If
+    Next iA
+    If best = CE_NO Then Exit Function
+
+Found:
+    ClashWitness = Situation(tA, wLA, wTB, wLB) & " - " & allowR.Ref & " allows it, but " & otherR.Ref & " prohibits it."
+    If best = CE_MAYBE Then
+        ClashWitness = "POSSIBLE " & ClashWitness & " (This depends on a distance between locations " & _
+                       "that is not known.)"
+    End If
+End Function
+
+Private Function Situation(ByVal tA As String, ByVal lA As String, ByVal tB As String, ByVal lB As String) As String
+    If SameText(tA, tB) Then
+        Situation = "one " & tA & " at " & lA & " and another " & tB & " at " & lB & " at the same time"
+    Else
+        Situation = tA & " at " & lA & " while " & tB & " is at " & lB
+    End If
+End Function
+
+'==============================================================================
+' Location dead-ends for one activity type
+'==============================================================================
+
+' Adds issues for activity type t. If focus is given, only issues involving
+' focus are added (used when saving a single rule).
+Private Sub AddLocationIssues(ByVal res As Collection, ByVal specs As Collection, ByVal t As String, _
+                              ByVal focus As CERuleSpec)
+    Dim s As CERuleSpec, blockIds As String, allowed As String, i As Long, loc As String, hit As Boolean
+    Dim focusIsBlock As Boolean
+
+    For Each s In specs
+        If s.IsBlock And SameText(s.subjectType, t) Then blockIds = ListAdd(blockIds, s.Ref)
+    Next s
+    If Len(blockIds) = 0 Then Exit Sub
+
+    For i = LBound(mLocs) To UBound(mLocs)
+        loc = mLocs(i)
+        If Not BlockedByAny(specs, t, loc) Then allowed = ListAdd(allowed, loc)
+    Next i
+
+    If Not focus Is Nothing Then focusIsBlock = focus.IsBlock
+
+    If Len(allowed) = 0 Then
+        If focus Is Nothing Or focusIsBlock Then
+            res.Add "Location dead-end for " & t & ": together, " & NiceList(blockIds, "and") & _
+                    " leave " & t & " with no location where it is allowed."
+        End If
+        Exit Sub
+    End If
+
+    ' pair rules whose WHEN clause can never be met
+    For Each s In specs
+        If s.IsPairRule And SameText(s.subjectType, t) Then
+            If focus Is Nothing Or focusIsBlock Or (s Is focus) Then
+                hit = False
+                For i = LBound(mLocs) To UBound(mLocs)
+                    If s.WhenLocations.Contains(mLocs(i)) And ListContains(allowed, mLocs(i)) Then
+                        hit = True
+                        Exit For
+                    End If
+                Next i
+                If Not hit Then
+                    res.Add s.Ref & " (" & t & "):  " & s.Sentence & vbCrLf & _
+                            "      Can never apply: " & t & " is only allowed at " & NiceList(allowed, "or") & _
+                            " (because of " & NiceList(blockIds, "and") & "), and this rule only applies elsewhere."
+                End If
+            End If
+        End If
+    Next s
+End Sub
+
+Private Function BlockedByAny(ByVal specs As Collection, ByVal t As String, ByVal loc As String) As Boolean
+    Dim s As CERuleSpec
+    For Each s In specs
+        If s.BlocksPlacement(t, loc) Then
+            BlockedByAny = True
+            Exit Function
+        End If
+    Next s
+End Function
+
+'==============================================================================
+' Helpers
+'==============================================================================
+
+' Enabled, complete rules; candidate (if given) replaces any stored rule with
+' its id and is always LAST
+Private Function ActiveRulesWith(ByVal candidate As CERule, ByVal rules As Collection) As Collection
+    Dim res As Collection, R As CERule
+    Set res = New Collection
+    For Each R In rules
+        If R.Enabled And Len(R.Validate()) = 0 Then
+            If candidate Is Nothing Then
+                res.Add R
+            ElseIf Len(candidate.RuleID) = 0 Or Not SameText(R.RuleID, candidate.RuleID) Then
+                res.Add R
+            End If
+        End If
+    Next R
+    If Not candidate Is Nothing Then res.Add candidate
+    Set ActiveRulesWith = res
+End Function
+
+Private Function Compile(ByVal rules As Collection) As Collection
+    Dim res As Collection, R As CERule, s As CERuleSpec
+    Set res = New Collection
+    For Each R In rules
+        Set s = New CERuleSpec
+        s.Init R
+        res.Add s
+    Next R
+    Set Compile = res
+End Function
+
+Private Sub PrepareUniverse(ByVal active As Collection)
+    mLocs = LocationUniverse(active)
+    mTypes = TypeUniverse(active)
+End Sub
+
+
+

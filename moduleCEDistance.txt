@@ -1,0 +1,43 @@
+'==============================================================================
+' Constraint Evaluation Engine - DISTANCE BETWEEN TWO LOCATIONS
+'
+' >>> This module is yours. Put your own logic in DistanceBetweenLocations. <<<
+' The code loader never overwrites this module once it exists.
+'
+' Every distance the rule engine needs comes through this one function:
+'   - the rule builder's contradiction checks ("could this allowance overlap
+'     that 'within X m' prohibition?")
+'   - CERuleSpec.AppliesToPair / ExplainPair, which the violation finder uses
+'     to decide whether two activities are within a rule's distance.
+'
+' What the engine guarantees about the call:
+'   - fromLocation / toLocation are location names as used in the rules,
+'     Locations_Table and ActivityData (trimmed), e.g. "Building 1".
+'   - It is never called with the same location twice; that is always 0 m.
+'   - Results are cached, and distances are treated as symmetric (A to B = B to
+'     A), so each pair is asked for at most once per run. modCEData.ClearDistanceCache
+'     forgets the cache; it is cleared each time GetRuleSet or ShowRuleBuilder runs.
+'   - If this function raises an error, the engine treats the distance as
+'     unknown and carries on (the error is written to the Immediate window).
+'
+' What the engine expects back:
+'   - the distance in metres, >= 0
+'   - or any negative number if it cannot be worked out (e.g. no such shape).
+'     "Within X m" questions about that pair are then answered ceMatchUnknown,
+'     never guessed.
+'
+' While this function is empty it returns -1, so everything works and every
+' "within X m" question about two different locations is answered "unknown".
+'==============================================================================
+Option Explicit
+
+Public Function DistanceBetweenLocations(ByVal fromLocation As String, ByVal toLocation As String) As Double
+
+    ' TODO: resolve the two location shapes, take their centres, convert to
+    '       long/lat and return VincentyDistance(...) in metres.
+
+    DistanceBetweenLocations = -1           ' unknown (not implemented yet)
+
+End Function
+
+

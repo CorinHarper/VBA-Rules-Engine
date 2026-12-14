@@ -1,0 +1,1044 @@
+Option Explicit
+'==============================================================================
+' frmRuleBuilder - Constraint Rule Builder
+'
+' Open it with ShowRuleBuilder (modCERuleBuilder). That reads Activities_Table
+' and Locations_Table into arrays and passes them to Init.
+'
+' Layout (all controls are placed at design time):
+'   Activity type [combo]                              counts
+'   RULES FOR <TYPE>                     | CHOOSE ITEMS  (shared tick-list
+'   [rule list]                          |   used by every "Choose..." button)
+'   New  Duplicate  Switch off  Delete   |
+'   RULE EDITOR                          | OVERVIEW  [ ] Whole rulebook
+'     WHEN / THEN / WHERE / NOTE         | [plain-English summary of all
+'     live preview, Save / Discard       |  the rules, or a check report]
+'
+' Rules never override each other. A rule that contradicts an existing enabled
+' rule cannot be saved (or switched on), and the form says which rules clash
+' and in what situation.
+'==============================================================================
+
+Private Const PICK_NONE As Long = 0
+Private Const PICK_WHEN As Long = 1
+Private Const PICK_TARGETS As Long = 2
+Private Const PICK_WHERE As Long = 3
+
+Private Const CLR_ACCENT As Long = &H794E1F     ' RGB(31, 78, 121)
+Private Const CLR_TEXT As Long = &H292521       ' RGB(33, 37, 41)
+Private Const CLR_MUTED As Long = &H7D756C      ' RGB(108, 117, 125)
+Private Const CLR_WARN As Long = &H659C         ' RGB(156, 101, 0)
+Private Const CLR_ERROR As Long = &H2A2AB0      ' RGB(176, 42, 42)
+Private Const CLR_OK As Long = &H3C7823         ' RGB(35, 120, 60)
+Private Const CLR_SOFT As Long = &HF7EADD       ' RGB(221, 234, 247)
+Private Const CLR_DISABLED As Long = &HD4CEC8   ' RGB(200, 206, 212)
+Private Const CLR_BUTTON As Long = &H8000000F   ' system button face
+
+Private mTypes As Variant           ' activity types (0-based)
+Private mLocs As Variant            ' locations (0-based)
+Private mRules As Collection        ' all rules, keyed by RuleID
+Private mType As String             ' selected activity type
+Private mWork As CERule             ' rule being edited (working copy)
+Private mBaseline As String         ' signature when editing began
+Private mIsNew As Boolean           ' mWork has not been saved yet
+Private mSuppress As Boolean        ' ignore events while code changes controls
+Private mPickCtx As Long            ' which list the picker is editing
+Private mPickSel As Object          ' ticked items (Scripting.Dictionary)
+Private mPickUniverse As Variant    ' items the picker shows
+
+'==============================================================================
+' PUBLIC
+'==============================================================================
+
+' activityTypes / locations: arrays (1-D or 2-D) or Ranges
+Public Sub Init(ByVal activityTypes As Variant, ByVal locations As Variant)
+    Dim i As Long
+
+    mTypes = CleanList(activityTypes)
+    mLocs = CleanList(locations)
+    Set mRules = LoadRules()
+
+    mSuppress = True
+    cboActivity.Clear
+    For i = LBound(mTypes) To UBound(mTypes)
+        cboActivity.AddItem mTypes(i)
+    Next i
+    AddOrphanTypes
+    mSuppress = False
+
+    If cboActivity.ListCount > 0 Then
+        cboActivity.ListIndex = 0           ' raises cboActivity_Change
+    Else
+        SetStatus "Activities_Table has no activity types, so there is nothing to write rules for.", True
+    End If
+    If UBound(mLocs) < 0 Then SetStatus "Locations_Table has no locations - location-based rules cannot be built.", True
+End Sub
+
+' The rules as held by the form (the same objects that were saved)
+Public Property Get AllRules() As Collection
+    Set AllRules = mRules
+End Property
+
+' Rules saved for an activity type that is no longer in Activities_Table stay
+' reachable: the type is added to the end of the list and flagged.
+Private Sub AddOrphanTypes()
+    Dim R As CERule
+    For Each R In mRules
+        If Not ComboHas(R.subjectType) And Len(R.subjectType) > 0 Then cboActivity.AddItem R.subjectType
+    Next R
+End Sub
+
+Private Function ComboHas(ByVal t As String) As Boolean
+    Dim i As Long
+    For i = 0 To cboActivity.ListCount - 1
+        If SameText(CStr(cboActivity.List(i)), t) Then
+            ComboHas = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function InTable(ByVal t As String) As Boolean
+    InTable = InList(t, mTypes)
+End Function
+
+' "" or e.g. "location Building 9 (not in Locations_Table)"
+Private Function UnknownIn(ByVal R As CERule) As String
+    UnknownIn = DescribeUnknownNames(R, mTypes, mLocs)
+End Function
+
+'==============================================================================
+' SET-UP
+'==============================================================================
+Private Sub UserForm_Initialize()
+    Set mRules = New Collection
+    FillCombo cboLocMode, Array("occurs anywhere", "occurs at" & Ell(), "occurs anywhere except" & Ell())
+    FillCombo cboEffect, Array("prohibit", "allow (guarantee)", "block this activity")
+    FillCombo cboTargetMode, Array("any other activity", "these activities" & Ell(), "all activities except" & Ell())
+    FillCombo cboScope, Array("at the same location", "within X m of it", "at these locations" & Ell(), _
+                              "within X m of these locations" & Ell(), "anywhere on site")
+    ClosePicker
+    SetEditorEnabled False
+    UpdateRuleButtons
+End Sub
+
+Private Sub FillCombo(ByVal c As MSForms.ComboBox, ByVal items As Variant)
+    Dim i As Long
+    c.Clear
+    For i = LBound(items) To UBound(items)
+        c.AddItem items(i)
+    Next i
+End Sub
+
+Private Sub SetEditorEnabled(ByVal isOn As Boolean)
+    cboLocMode.Enabled = isOn
+    cboEffect.Enabled = isOn
+    cboTargetMode.Enabled = isOn
+    cboScope.Enabled = isOn
+    txtDistance.Enabled = isOn
+    txtNote.Enabled = isOn
+    btnPickWhen.Enabled = isOn
+    btnPickTargets.Enabled = isOn
+    btnPickWhere.Enabled = isOn
+    If Not isOn Then
+        btnSave.Enabled = False
+        btnRevert.Enabled = False
+    End If
+End Sub
+
+Private Function Ell() As String
+    Ell = ChrW$(8230)
+End Function
+
+'==============================================================================
+' ACTIVITY TYPE
+'==============================================================================
+Private Sub cboActivity_Change()
+    If mSuppress Then Exit Sub
+    If cboActivity.ListIndex < 0 Then Exit Sub
+    SelectType CStr(cboActivity.value)
+End Sub
+
+Private Sub SelectType(ByVal newType As String)
+    If SameText(newType, mType) And Not mWork Is Nothing Then Exit Sub
+    If Not ConfirmDiscard() Then
+        SyncActivityCombo
+        Exit Sub
+    End If
+    mType = newType
+    SetEditorEnabled True
+    RefreshRuleList
+    StartNewRule
+    RefreshOverview
+End Sub
+
+Private Sub SyncActivityCombo()
+    Dim i As Long, was As Boolean
+    was = mSuppress: mSuppress = True
+    For i = 0 To cboActivity.ListCount - 1
+        If SameText(CStr(cboActivity.List(i)), mType) Then
+            cboActivity.ListIndex = i
+            Exit For
+        End If
+    Next i
+    mSuppress = was
+End Sub
+
+'==============================================================================
+' RULE LIST
+'==============================================================================
+Private Sub RefreshRuleList()
+    Dim R As CERule, n As Long, nOff As Long, nIn As Long, was As Boolean, s As String, unknownIds As String
+
+    was = mSuppress: mSuppress = True
+    lstRules.Clear
+    For Each R In mRules
+        If SameText(R.subjectType, mType) Then
+            lstRules.AddItem R.RuleID
+            lstRules.List(n, 1) = IIf(R.Enabled, "On", "Off")
+            lstRules.List(n, 2) = R.Kind
+            If Len(UnknownIn(R)) > 0 Then
+                lstRules.List(n, 3) = "[NAMES NOT IN TABLES]  " & R.Sentence
+                unknownIds = ListAdd(unknownIds, R.RuleID)
+            Else
+                lstRules.List(n, 3) = R.Sentence
+            End If
+            n = n + 1
+            If Not R.Enabled Then nOff = nOff + 1
+        ElseIf R.Enabled Then
+            If R.TargetContains(mType) Then nIn = nIn + 1
+        End If
+    Next R
+    If n = 0 Then
+        lstRules.AddItem ""
+        lstRules.List(0, 3) = "No rules yet. Build one below, then click Save rule."
+    End If
+    mSuppress = was
+
+    lblRulesHdr.Caption = "RULES FOR " & UCase$(mType)
+    s = n & " rule" & IIf(n = 1, "", "s")
+    If Not InTable(mType) Then
+        s = UCase$(mType) & " IS NOT IN " & UCase$(CE_ACTIVITY_TABLE) & " - edit or delete these rules.   " & s
+    ElseIf Len(unknownIds) > 0 Then
+        s = NiceList(unknownIds, "and") & " name" & IIf(ListCount(unknownIds) = 1, "s", "") & _
+            " things not in the tables - select to see which.   " & s
+    End If
+    If nOff > 0 Then s = s & " (" & nOff & " switched off)"
+    If nIn > 0 Then s = s & "   " & ChrW$(183) & "   " & nIn & " rule" & IIf(nIn = 1, "", "s") & _
+                       " on other activity types also affect " & mType
+    lblCounts.Caption = s
+
+    SyncRuleSelection
+    UpdateRuleButtons
+End Sub
+
+Private Sub SyncRuleSelection()
+    Dim i As Long, was As Boolean
+    was = mSuppress: mSuppress = True
+    lstRules.ListIndex = -1
+    If Not mWork Is Nothing Then
+        If Not mIsNew Then
+            For i = 0 To lstRules.ListCount - 1
+                If SameText(CStr(lstRules.List(i, 0)), mWork.RuleID) Then
+                    lstRules.ListIndex = i
+                    Exit For
+                End If
+            Next i
+        End If
+    End If
+    mSuppress = was
+End Sub
+
+Private Function SelectedRule() As CERule
+    Dim id As String
+    If lstRules.ListIndex < 0 Then Exit Function
+    id = CStr(lstRules.List(lstRules.ListIndex, 0))
+    If Len(id) = 0 Then Exit Function
+    Set SelectedRule = GetRule(id)
+End Function
+
+Private Function GetRule(ByVal id As String) As CERule
+    Dim R As CERule
+    For Each R In mRules
+        If SameText(R.RuleID, id) Then
+            Set GetRule = R
+            Exit Function
+        End If
+    Next R
+End Function
+
+Private Sub UpdateRuleButtons()
+    Dim R As CERule
+    Set R = SelectedRule()
+    btnNew.Enabled = (Len(mType) > 0)
+    btnDuplicate.Enabled = Not R Is Nothing
+    btnDelete.Enabled = Not R Is Nothing
+    btnToggle.Enabled = Not R Is Nothing
+    If R Is Nothing Then
+        btnToggle.Caption = "Switch off"
+    ElseIf R.Enabled Then
+        btnToggle.Caption = "Switch off"
+    Else
+        btnToggle.Caption = "Switch on"
+    End If
+End Sub
+
+Private Sub lstRules_Change()
+    Dim R As CERule
+    If mSuppress Then Exit Sub
+    Set R = SelectedRule()
+    If R Is Nothing Then
+        SyncRuleSelection
+        UpdateRuleButtons
+        Exit Sub
+    End If
+    If Not mIsNew And Not mWork Is Nothing Then
+        If SameText(R.RuleID, mWork.RuleID) Then
+            UpdateRuleButtons
+            Exit Sub
+        End If
+    End If
+    If Not ConfirmDiscard() Then
+        SyncRuleSelection
+        UpdateRuleButtons
+        Exit Sub
+    End If
+    LoadRule R
+End Sub
+
+Private Sub btnNew_Click()
+    If Not ConfirmDiscard() Then Exit Sub
+    StartNewRule
+    SetStatus "New rule for " & mType & ". Work through WHEN, THEN and WHERE - the preview shows the result."
+End Sub
+
+Private Sub btnDuplicate_Click()
+    Dim R As CERule
+    Set R = SelectedRule()
+    If R Is Nothing Then Exit Sub
+    If Not ConfirmDiscard() Then Exit Sub
+    StartNewRule R
+    SetStatus "Copy of " & R.RuleID & " loaded as a new rule. Change it, then click Save rule."
+End Sub
+
+Private Sub btnToggle_Click()
+    Dim R As CERule, issues As Collection
+    Set R = SelectedRule()
+    If R Is Nothing Then Exit Sub
+
+    If Not R.Enabled Then
+        Set issues = FindContradictions(R, mRules)
+        If issues.Count > 0 Then
+            ReportContradictions issues, R.RuleID & " can't be switched on"
+            Exit Sub
+        End If
+    End If
+
+    R.Enabled = Not R.Enabled
+    R.Modified = Now
+    If Not mIsNew And Not mWork Is Nothing Then
+        If SameText(mWork.RuleID, R.RuleID) Then mWork.Enabled = R.Enabled
+    End If
+    If PersistRules() Then
+        SetStatus R.RuleID & " is now " & IIf(R.Enabled, "ON.", "OFF (kept, but ignored).")
+    ElseIf Not mIsNew And Not mWork Is Nothing Then
+        If SameText(mWork.RuleID, R.RuleID) Then mWork.Enabled = Not R.Enabled
+    End If
+    RefreshRuleList
+    RefreshEditor
+    RefreshOverview
+End Sub
+
+Private Sub btnDelete_Click()
+    Dim R As CERule, id As String, wasEditing As Boolean
+    Set R = SelectedRule()
+    If R Is Nothing Then Exit Sub
+    If MsgBox("Delete rule " & R.RuleID & "?" & vbCrLf & vbCrLf & R.Sentence, _
+              vbQuestion + vbYesNo + vbDefaultButton2, "Delete rule") <> vbYes Then Exit Sub
+
+    id = R.RuleID
+    wasEditing = Not mIsNew And SameText(mWork.RuleID, id)
+    mRules.Remove id
+    If PersistRules() Then SetStatus "Deleted " & id & "."
+    RefreshRuleList
+    If wasEditing Then StartNewRule Else RefreshEditor
+    RefreshOverview
+End Sub
+
+'==============================================================================
+' RULE EDITOR
+'==============================================================================
+Private Sub StartNewRule(Optional ByVal template As CERule)
+    If template Is Nothing Then
+        Set mWork = New CERule
+        mWork.subjectType = mType
+        mBaseline = mWork.Signature(True)
+    Else
+        Set mWork = template.Clone
+        mWork.RuleID = ""
+        mWork.Enabled = True
+        mWork.Modified = 0
+        mBaseline = ""                  ' a copy counts as unsaved work
+    End If
+    mIsNew = True
+    LoadEditor
+    SyncRuleSelection
+    UpdateRuleButtons
+    ' a blank rule starts at its first open question: which activities?
+    If template Is Nothing Then OpenPicker PICK_TARGETS
+End Sub
+
+Private Sub LoadRule(ByVal R As CERule)
+    Set mWork = R.Clone
+    mIsNew = False
+    mBaseline = mWork.Signature(True)
+    LoadEditor
+    SyncRuleSelection
+    UpdateRuleButtons
+End Sub
+
+' mWork -> controls
+Private Sub LoadEditor()
+    Dim was As Boolean
+    was = mSuppress: mSuppress = True
+    cboLocMode.ListIndex = mWork.LocMode
+    cboEffect.ListIndex = mWork.Effect
+    cboTargetMode.ListIndex = mWork.TargetMode
+    cboScope.ListIndex = mWork.scope
+    If mWork.Distance > 0 Then txtDistance.text = CStr(mWork.Distance) Else txtDistance.text = ""
+    txtNote.text = mWork.Note
+    lblSubject.Caption = mType
+    lblSubject.ControlTipText = mType
+    mSuppress = was
+    ClosePicker
+    RefreshEditor
+End Sub
+
+' controls -> mWork
+Private Sub EditorChanged()
+    If mSuppress Or mWork Is Nothing Then Exit Sub
+    mWork.LocMode = cboLocMode.ListIndex
+    mWork.Effect = cboEffect.ListIndex
+    mWork.TargetMode = cboTargetMode.ListIndex
+    mWork.scope = cboScope.ListIndex
+    mWork.Distance = ParseDistance(txtDistance.text)
+    mWork.Note = Trim$(txtNote.text)
+    If mPickCtx <> PICK_NONE Then
+        If Not PickContextActive(mPickCtx) Then ClosePicker
+    End If
+    RefreshEditor
+End Sub
+
+Private Sub cboLocMode_Change()
+    EditorChanged
+    AutoOpenPicker PICK_WHEN
+End Sub
+
+Private Sub cboEffect_Change()
+    EditorChanged
+    If mSuppress Or mWork Is Nothing Then Exit Sub
+    ' a block rule only makes sense with locations
+    If mWork.Effect = ceBlockSelf And mWork.LocMode = ceLocAnywhere Then
+        cboLocMode.ListIndex = ceLocAt          ' raises cboLocMode_Change, which opens the picker
+        Exit Sub
+    End If
+    AutoOpenPicker PICK_TARGETS
+End Sub
+
+Private Sub cboTargetMode_Change()
+    EditorChanged
+    AutoOpenPicker PICK_TARGETS
+End Sub
+
+Private Sub cboScope_Change()
+    EditorChanged
+    If mSuppress Or mWork Is Nothing Then Exit Sub
+    If mWork.UsesDistance And mWork.Distance <= 0 And Me.Visible Then txtDistance.SetFocus
+    AutoOpenPicker PICK_WHERE
+End Sub
+
+Private Sub txtDistance_Change()
+    EditorChanged
+End Sub
+
+Private Sub txtNote_Change()
+    EditorChanged
+End Sub
+
+Private Sub btnPickWhen_Click()
+    OpenPicker PICK_WHEN
+End Sub
+
+Private Sub btnPickTargets_Click()
+    OpenPicker PICK_TARGETS
+End Sub
+
+Private Sub btnPickWhere_Click()
+    OpenPicker PICK_WHERE
+End Sub
+
+' Redraw everything that depends on mWork
+Private Sub RefreshEditor()
+    Dim msg As String, dup As String, dirty As Boolean, blocked As Boolean
+
+    If mWork Is Nothing Then Exit Sub
+    blocked = (mWork.Effect = ceBlockSelf)
+    dirty = IsDirty()
+
+    If mIsNew Then
+        lblEditorHdr.Caption = "NEW RULE FOR " & UCase$(mType)
+    ElseIf mWork.Enabled Then
+        lblEditorHdr.Caption = "EDITING " & mWork.RuleID
+    Else
+        lblEditorHdr.Caption = "EDITING " & mWork.RuleID & "  (switched off)"
+    End If
+
+    ' WHEN
+    btnPickWhen.Visible = mWork.NeedsLocList
+    SetSummary lblWhenSummary, WhenSummary(), _
+               (mWork.NeedsLocList And ListCount(mWork.LocList) = 0) Or (blocked And mWork.LocMode = ceLocAnywhere)
+
+    ' THEN
+    cboTargetMode.Enabled = Not blocked
+    btnPickTargets.Visible = mWork.NeedsTargetList
+    SetSummary lblThenSummary, ThenSummary(), (mWork.NeedsTargetList And ListCount(mWork.TargetList) = 0)
+
+    ' WHERE
+    cboScope.Enabled = Not blocked
+    If blocked Then lblWhere.ForeColor = CLR_DISABLED Else lblWhere.ForeColor = CLR_ACCENT
+    txtDistance.Visible = mWork.UsesDistance
+    lblMetres.Visible = mWork.UsesDistance
+    btnPickWhere.Visible = mWork.NeedsScopeList
+    SetSummary lblWhereSummary, WhereSummary(), _
+               (mWork.NeedsScopeList And ListCount(mWork.ScopeLocList) = 0) Or (mWork.UsesDistance And mWork.Distance <= 0)
+
+    lblPreview.Caption = mWork.Sentence
+
+    msg = mWork.Validate()
+    If Len(msg) = 0 Then dup = FindDuplicate()
+    If Len(msg) > 0 Then
+        lblValidation.ForeColor = CLR_WARN
+        lblValidation.Caption = "To finish this rule: " & msg
+    ElseIf Len(dup) > 0 Then
+        lblValidation.ForeColor = CLR_ERROR
+        lblValidation.Caption = "This is identical to " & dup & ". Change something before saving."
+    ElseIf Len(UnknownIn(mWork)) > 0 Then
+        ' allowed, but it will never match data that uses the table names
+        lblValidation.ForeColor = CLR_WARN
+        lblValidation.Caption = "Names " & UnknownIn(mWork) & ". Untick or replace them, or add them to the table." & _
+                                IIf(dirty, "  (Can still be saved.)", "")
+    ElseIf dirty Then
+        lblValidation.ForeColor = CLR_OK
+        lblValidation.Caption = "Ready to save. It will be checked against the other rules for contradictions."
+    ElseIf Not mIsNew Then
+        lblValidation.ForeColor = CLR_MUTED
+        lblValidation.Caption = "Saved. No unsaved changes."
+    Else
+        lblValidation.Caption = ""
+    End If
+
+    btnSave.Enabled = dirty And Len(msg) = 0 And Len(dup) = 0
+    btnRevert.Enabled = dirty
+    HighlightPickButtons
+End Sub
+
+Private Function WhenSummary() As String
+    Dim blocked As Boolean
+    blocked = (mWork.Effect = ceBlockSelf)
+    Select Case mWork.LocMode
+        Case ceLocAt
+            If blocked Then
+                WhenSummary = ListSummary(mWork.LocList, "Never allowed at: ")
+            Else
+                WhenSummary = ListSummary(mWork.LocList, "Only when " & mType & " is at: ")
+            End If
+        Case ceLocNotAt
+            If blocked Then
+                WhenSummary = ListSummary(mWork.LocList, "Only allowed at: ")
+            Else
+                WhenSummary = ListSummary(mWork.LocList, "Applies everywhere except: ")
+            End If
+        Case Else
+            If blocked Then
+                WhenSummary = "A block rule needs locations - choose 'occurs at...' or 'occurs anywhere except...'."
+            Else
+                WhenSummary = "Applies wherever " & mType & " takes place."
+            End If
+    End Select
+End Function
+
+Private Function ThenSummary() As String
+    If mWork.Effect = ceBlockSelf Then
+        ThenSummary = mType & " itself is restricted - no other activity is involved."
+        Exit Function
+    End If
+    Select Case mWork.TargetMode
+        Case ceTargetAny
+            ThenSummary = "Every activity type, including other " & mType & " activities."
+        Case ceTargetExcept
+            ThenSummary = ListSummary(mWork.TargetList, "Every activity type except: ")
+        Case Else
+            ThenSummary = ListSummary(mWork.TargetList, IIf(mWork.Effect = ceAllow, "Allowed: ", "Prohibited: "))
+    End Select
+    If mWork.Effect = ceAllow Then ThenSummary = ThenSummary & "   (no rule may prohibit this)"
+End Function
+
+Private Function WhereSummary() As String
+    If mWork.Effect = ceBlockSelf Then
+        WhereSummary = "Not used by block rules."
+        Exit Function
+    End If
+    Select Case mWork.scope
+        Case ceScopeWithin
+            If mWork.Distance <= 0 Then
+                WhereSummary = "Enter the distance in metres."
+            Else
+                WhereSummary = "Measured from the location of the " & mType & "."
+            End If
+        Case ceScopeAtLocations
+            WhereSummary = ListSummary(mWork.ScopeLocList, "Locations: ")
+        Case ceScopeWithinOfLocations
+            If mWork.Distance <= 0 Then
+                WhereSummary = "Enter the distance in metres, then tick the locations to measure from."
+            Else
+                WhereSummary = ListSummary(mWork.ScopeLocList, "Measured from: ")
+            End If
+        Case ceScopeAnywhere
+            WhereSummary = "Anywhere on site, whenever both activities overlap in time."
+        Case Else
+            WhereSummary = "Both activities at the same location at the same time."
+    End Select
+End Function
+
+Private Function ListSummary(ByVal s As String, ByVal prefix As String) As String
+    Dim n As Long
+    n = ListCount(s)
+    If n = 0 Then
+        ListSummary = "Nothing ticked yet - click Choose" & Ell()
+    Else
+        ListSummary = prefix & NiceList(s, "and", 4)
+    End If
+End Function
+
+Private Sub SetSummary(ByVal lbl As MSForms.label, ByVal text As String, ByVal isWarning As Boolean)
+    lbl.Caption = text
+    lbl.ControlTipText = text
+    If isWarning Then lbl.ForeColor = CLR_WARN Else lbl.ForeColor = CLR_MUTED
+End Sub
+
+Private Function ParseDistance(ByVal s As String) As Double
+    s = Trim$(s)
+    If Len(s) = 0 Then Exit Function
+    If IsNumeric(s) Then
+        If CDbl(s) > 0 Then ParseDistance = CDbl(s)
+    End If
+End Function
+
+Private Function IsDirty() As Boolean
+    If mWork Is Nothing Then Exit Function
+    IsDirty = (mWork.Signature(True) <> mBaseline)
+End Function
+
+Private Function ConfirmDiscard() As Boolean
+    If Not IsDirty() Then
+        ConfirmDiscard = True
+        Exit Function
+    End If
+    ConfirmDiscard = (MsgBox("The rule you are editing has unsaved changes:" & vbCrLf & vbCrLf & _
+                             mWork.Sentence & vbCrLf & vbCrLf & "Discard them?", _
+                             vbExclamation + vbYesNo + vbDefaultButton2, "Unsaved changes") = vbYes)
+End Function
+
+' RuleID of an existing rule with exactly the same logic, or ""
+Private Function FindDuplicate() As String
+    Dim R As CERule, sig As String
+    sig = mWork.Signature(False)
+    For Each R In mRules
+        If Not SameText(R.RuleID, mWork.RuleID) Then
+            If R.Signature(False) = sig Then
+                FindDuplicate = R.RuleID
+                Exit Function
+            End If
+        End If
+    Next R
+End Function
+
+Private Sub btnSave_Click()
+    Dim msg As String, dup As String, candidate As CERule, issues As Collection
+
+    msg = mWork.Validate()
+    If Len(msg) > 0 Then
+        MsgBox "This rule is not finished yet:" & vbCrLf & vbCrLf & msg, vbExclamation, "Save rule"
+        Exit Sub
+    End If
+    dup = FindDuplicate()
+    If Len(dup) > 0 Then
+        MsgBox "This rule is identical to " & dup & ", so it was not saved.", vbExclamation, "Save rule"
+        Exit Sub
+    End If
+
+    ' contradiction check (a switched-off rule is checked as if it were on)
+    Set candidate = mWork.Clone
+    candidate.Normalize
+    candidate.Enabled = True
+    Set issues = FindContradictions(candidate, mRules)
+    If issues.Count > 0 Then
+        ReportContradictions issues, "This rule can't be saved"
+        Exit Sub
+    End If
+
+    mWork.Normalize
+    mWork.Modified = Now
+    If mIsNew Then
+        mWork.RuleID = NextRuleId(mRules)
+        mRules.Add mWork.Clone, mWork.RuleID
+    Else
+        ReplaceRule mWork.Clone
+    End If
+
+    If Not PersistRules() Then
+        If mIsNew Then mWork.RuleID = ""        ' still unsaved; the user can try again
+        RefreshRuleList
+        RefreshEditor
+        Exit Sub
+    End If
+    SetStatus "Saved " & mWork.RuleID & ":  " & mWork.Sentence
+    mIsNew = False
+    mBaseline = mWork.Signature(True)
+    RefreshRuleList
+    LoadEditor
+    RefreshOverview
+End Sub
+
+Private Sub btnRevert_Click()
+    Dim R As CERule
+    If mIsNew Then
+        StartNewRule
+    Else
+        Set R = GetRule(mWork.RuleID)
+        If R Is Nothing Then StartNewRule Else LoadRule R
+    End If
+    SetStatus "Changes discarded."
+End Sub
+
+Private Sub ReplaceRule(ByVal newRule As CERule)
+    Dim i As Long
+    For i = 1 To mRules.Count
+        If SameText(mRules(i).RuleID, newRule.RuleID) Then
+            mRules.Remove i
+            If i > mRules.Count Then
+                mRules.Add newRule, newRule.RuleID
+            Else
+                mRules.Add newRule, newRule.RuleID, i
+            End If
+            Exit Sub
+        End If
+    Next i
+    mRules.Add newRule, newRule.RuleID
+End Sub
+
+' Writes mRules to the sheet. If that fails, mRules is reloaded from the sheet
+' so the form never shows rules that were not saved.
+Private Function PersistRules() As Boolean
+    Dim msg As String
+    On Error GoTo Failed
+    SaveRules mRules
+    PersistRules = True
+    Exit Function
+Failed:
+    msg = Err.Description
+    On Error GoTo 0
+    Set mRules = LoadRules()
+    SetStatus "Nothing was saved - could not write to the '" & CE_RULES_SHEET & "' sheet: " & msg, True
+End Function
+
+' Show contradictions: full list in the overview box, short version in a message
+Private Sub ReportContradictions(ByVal issues As Collection, ByVal headline As String)
+    Dim n As Long, txt As String
+    n = issues.Count
+    txt = headline & " because it contradicts " & IIf(n = 1, "an existing rule", n & " existing rules") & ":" & _
+          vbCrLf & vbCrLf & JoinItems(issues, vbCrLf & vbCrLf) & vbCrLf & vbCrLf & _
+          "Rules never override each other. To fix this, narrow one of the rules so they no longer " & _
+          "overlap (for example, add an exception), or delete or switch off the rule that is wrong."
+
+    lblOverviewHdr.Caption = "CONTRADICTIONS"
+    txtOverview.text = txt
+    ScrollOverviewToTop
+    SetStatus headline & " - see CONTRADICTIONS on the right.", True
+
+    MsgBox headline & " because it contradicts " & IIf(n = 1, "an existing rule", n & " existing rules") & ":" & _
+           vbCrLf & vbCrLf & JoinItems(issues, vbCrLf & vbCrLf, 3) & vbCrLf & vbCrLf & _
+           "Narrow one of the rules so they no longer overlap, or remove the one that is wrong. " & _
+           "The full list is in the panel on the right.", vbExclamation, "Contradiction"
+End Sub
+
+'==============================================================================
+' PICKER (shared tick-list)
+'==============================================================================
+Private Function PickContextActive(ByVal ctx As Long) As Boolean
+    If mWork Is Nothing Then Exit Function
+    Select Case ctx
+        Case PICK_WHEN: PickContextActive = mWork.NeedsLocList
+        Case PICK_TARGETS: PickContextActive = mWork.NeedsTargetList
+        Case PICK_WHERE: PickContextActive = mWork.NeedsScopeList
+    End Select
+End Function
+
+Private Function GetPickList(ByVal ctx As Long) As String
+    Select Case ctx
+        Case PICK_WHEN: GetPickList = mWork.LocList
+        Case PICK_TARGETS: GetPickList = mWork.TargetList
+        Case PICK_WHERE: GetPickList = mWork.ScopeLocList
+    End Select
+End Function
+
+Private Sub SetPickList(ByVal ctx As Long, ByVal s As String)
+    Select Case ctx
+        Case PICK_WHEN: mWork.LocList = s
+        Case PICK_TARGETS: mWork.TargetList = s
+        Case PICK_WHERE: mWork.ScopeLocList = s
+    End Select
+End Sub
+
+Private Function PickTitle(ByVal ctx As Long) As String
+    Select Case ctx
+        Case PICK_WHEN: PickTitle = "CHOOSE  -  WHEN LOCATIONS"
+        Case PICK_TARGETS: PickTitle = "CHOOSE  -  ACTIVITY TYPES"
+        Case PICK_WHERE: PickTitle = "CHOOSE  -  WHERE LOCATIONS"
+    End Select
+End Function
+
+Private Function PickHint(ByVal ctx As Long) As String
+    Dim verb As String
+    If mWork.Effect = ceAllow Then verb = "allowed" Else verb = "prohibited"
+    Select Case ctx
+        Case PICK_WHEN
+            If mWork.Effect = ceBlockSelf Then
+                If mWork.LocMode = ceLocAt Then
+                    PickHint = "Tick the locations where " & mType & " is never allowed."
+                Else
+                    PickHint = "Tick the ONLY locations where " & mType & " is allowed."
+                End If
+            ElseIf mWork.LocMode = ceLocAt Then
+                PickHint = "Tick the locations where " & mType & " triggers this rule."
+            Else
+                PickHint = "Tick the locations that are EXEMPT. The rule applies to " & mType & " everywhere else."
+            End If
+        Case PICK_TARGETS
+            If mWork.TargetMode = ceTargetExcept Then
+                PickHint = "Tick the activity types that are EXEMPT. Every other type is " & verb & "."
+            Else
+                PickHint = "Tick the activity types that are " & verb & "."
+            End If
+        Case PICK_WHERE
+            If mWork.scope = ceScopeWithinOfLocations Then
+                PickHint = "Tick the locations the distance is measured from."
+            Else
+                PickHint = "Tick the locations where the chosen activities are " & verb & "."
+            End If
+    End Select
+End Function
+
+Private Sub AutoOpenPicker(ByVal ctx As Long)
+    If mSuppress Or mWork Is Nothing Then Exit Sub
+    If PickContextActive(ctx) And ListCount(GetPickList(ctx)) = 0 Then OpenPicker ctx
+End Sub
+
+Private Sub OpenPicker(ByVal ctx As Long)
+    Dim items As Variant, master As Variant, i As Long, s As String
+
+    If Not PickContextActive(ctx) Then Exit Sub
+    mPickCtx = ctx
+
+    Set mPickSel = CreateObject("Scripting.Dictionary")
+    mPickSel.CompareMode = vbTextCompare
+    items = SplitList(GetPickList(ctx))
+    For i = LBound(items) To UBound(items)
+        mPickSel(items(i)) = True
+    Next i
+
+    ' supplied list, plus any saved item no longer in it (so it can be seen and unticked)
+    If ctx = PICK_TARGETS Then master = mTypes Else master = mLocs
+    For i = LBound(master) To UBound(master)
+        s = ListAdd(s, CStr(master(i)))
+    Next i
+    For i = LBound(items) To UBound(items)
+        s = ListAdd(s, items(i))
+    Next i
+    mPickUniverse = SplitList(s)
+
+    lblPickHdr.Caption = PickTitle(ctx)
+    lblPickHint.Caption = PickHint(ctx)
+    lblPickHint.ForeColor = CLR_TEXT
+    lstPick.Enabled = True
+    btnAll.Enabled = True
+    btnNone.Enabled = True
+    btnDone.Enabled = True
+    RefreshPickList
+    HighlightPickButtons
+End Sub
+
+Private Sub ClosePicker()
+    Dim was As Boolean
+    mPickCtx = PICK_NONE
+    Set mPickSel = Nothing
+    was = mSuppress: mSuppress = True
+    lstPick.Clear
+    mSuppress = was
+    lblPickHdr.Caption = "CHOOSE"
+    lblPickHint.Caption = "Click a Choose" & Ell() & " button in the rule editor. The locations or activity " & _
+                          "types to tick will appear here."
+    lblPickHint.ForeColor = CLR_MUTED
+    lblPickCount.Caption = ""
+    lstPick.Enabled = False
+    btnAll.Enabled = False
+    btnNone.Enabled = False
+    btnDone.Enabled = False
+    HighlightPickButtons
+End Sub
+
+Private Sub RefreshPickList()
+    Dim i As Long, was As Boolean
+    If mPickCtx = PICK_NONE Then Exit Sub
+    was = mSuppress: mSuppress = True
+    lstPick.Clear
+    lstPick.ColumnCount = 2
+    lstPick.ColumnWidths = "290 pt;110 pt"
+    For i = LBound(mPickUniverse) To UBound(mPickUniverse)
+        lstPick.AddItem mPickUniverse(i)
+        If Not PickItemInTable(mPickUniverse(i)) Then
+            lstPick.List(lstPick.ListCount - 1, 1) = "not in table"
+        End If
+        If mPickSel.Exists(mPickUniverse(i)) Then lstPick.Selected(lstPick.ListCount - 1) = True
+    Next i
+    mSuppress = was
+    UpdatePickCount
+End Sub
+
+' Is a picker item in the reference table for the current list?
+Private Function PickItemInTable(ByVal item As String) As Boolean
+    If mPickCtx = PICK_TARGETS Then
+        PickItemInTable = (UBound(mTypes) < 0) Or InList(item, mTypes)
+    Else
+        PickItemInTable = (UBound(mLocs) < 0) Or InList(item, mLocs)
+    End If
+End Function
+
+Private Sub UpdatePickCount()
+    If mPickCtx = PICK_NONE Then Exit Sub
+    lblPickCount.Caption = mPickSel.Count & " of " & lstPick.ListCount & " ticked"
+End Sub
+
+Private Sub lstPick_Change()
+    If mSuppress Or mPickCtx = PICK_NONE Then Exit Sub
+    SyncPickFromList
+End Sub
+
+Private Sub btnAll_Click()
+    SetAllTicks True
+End Sub
+
+Private Sub btnNone_Click()
+    SetAllTicks False
+End Sub
+
+Private Sub btnDone_Click()
+    ClosePicker
+End Sub
+
+Private Sub SetAllTicks(ByVal value As Boolean)
+    Dim i As Long, was As Boolean
+    If mPickCtx = PICK_NONE Then Exit Sub
+    was = mSuppress: mSuppress = True
+    For i = 0 To lstPick.ListCount - 1
+        lstPick.Selected(i) = value
+    Next i
+    mSuppress = was
+    SyncPickFromList
+End Sub
+
+' ticks -> mWork (kept in the order of the supplied list)
+Private Sub SyncPickFromList()
+    Dim i As Long, k As String, s As String
+    For i = 0 To lstPick.ListCount - 1
+        k = CStr(lstPick.List(i, 0))
+        If lstPick.Selected(i) Then
+            mPickSel(k) = True
+        ElseIf mPickSel.Exists(k) Then
+            mPickSel.Remove k
+        End If
+    Next i
+    For i = LBound(mPickUniverse) To UBound(mPickUniverse)
+        k = CStr(mPickUniverse(i))
+        If mPickSel.Exists(k) Then s = ListAdd(s, k)
+    Next i
+    SetPickList mPickCtx, s
+    UpdatePickCount
+    RefreshEditor
+End Sub
+
+Private Sub HighlightPickButtons()
+    PaintPickButton btnPickWhen, (mPickCtx = PICK_WHEN)
+    PaintPickButton btnPickTargets, (mPickCtx = PICK_TARGETS)
+    PaintPickButton btnPickWhere, (mPickCtx = PICK_WHERE)
+End Sub
+
+Private Sub PaintPickButton(ByVal b As MSForms.CommandButton, ByVal active As Boolean)
+    If active Then
+        b.BackColor = CLR_SOFT
+        b.Font.bold = True
+    Else
+        b.BackColor = CLR_BUTTON
+        b.Font.bold = False
+    End If
+End Sub
+
+'==============================================================================
+' OVERVIEW
+'==============================================================================
+Private Sub RefreshOverview()
+    If Len(mType) = 0 Then Exit Sub
+    If chkWholeRulebook.value = True Then
+        lblOverviewHdr.Caption = "OVERVIEW  -  WHOLE RULEBOOK"
+        txtOverview.text = RulebookOverview(mRules)
+    Else
+        lblOverviewHdr.Caption = "OVERVIEW  -  " & UCase$(mType)
+        txtOverview.text = ActivityOverview(mType, mRules, True)
+    End If
+    ScrollOverviewToTop
+End Sub
+
+Private Sub ScrollOverviewToTop()
+    txtOverview.SelStart = 0
+End Sub
+
+Private Sub chkWholeRulebook_Click()
+    RefreshOverview
+End Sub
+
+Private Sub btnCheckAll_Click()
+    lblOverviewHdr.Caption = "CONTRADICTION CHECK  -  ALL ENABLED RULES"
+    txtOverview.text = ContradictionReport(mRules)
+    ScrollOverviewToTop
+    SetStatus "Contradiction check finished - the result is on the right. Change the activity type or tick " & _
+              "'Whole rulebook' to return to the overview."
+End Sub
+
+'==============================================================================
+' FOOTER / CLOSE
+'==============================================================================
+Private Sub SetStatus(ByVal msg As String, Optional ByVal isError As Boolean = False)
+    lblStatus.Caption = msg
+    If isError Then lblStatus.ForeColor = CLR_ERROR Else lblStatus.ForeColor = CLR_ACCENT
+End Sub
+
+Private Sub btnClose_Click()
+    Unload Me
+End Sub
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If Not ConfirmDiscard() Then Cancel = True
+End Sub
+
+
+
